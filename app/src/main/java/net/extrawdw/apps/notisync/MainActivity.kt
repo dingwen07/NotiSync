@@ -1,6 +1,7 @@
 package net.extrawdw.apps.notisync
 
 import android.content.Intent
+import android.nfc.NfcAdapter
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -157,7 +158,7 @@ class MainActivity : ComponentActivity() {
 
     private fun updatePendingPairingPayload(intent: Intent?) {
         intent ?: return
-        if (intent.action == ACTION_OPEN_DEVICE_DETAILS) return
+        if (intent.action != Intent.ACTION_VIEW && intent.action != NfcAdapter.ACTION_NDEF_DISCOVERED) return
         // Reopening the app from the Recents list re-delivers the task's base intent — for a
         // QR-launched task that's the original pairing deep link. Ignore it, otherwise every
         // return-from-Recents would surface the trust dialog again.

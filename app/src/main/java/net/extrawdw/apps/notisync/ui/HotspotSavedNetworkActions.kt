@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -23,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -73,12 +76,20 @@ internal fun HotspotSavedNetworkActions(details: SavedHotspot) {
         }
         AlertDialog(
             onDismissRequest = { showQr = false },
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 408.dp),
             title = { Text(details.ssid) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     bitmap?.let {
-                        Image(it.asImageBitmap(), stringResource(R.string.hotspot_show_qr),
-                            Modifier.fillMaxWidth().aspectRatio(1f))
+                        Image(
+                            it.asImageBitmap(),
+                            stringResource(R.string.hotspot_show_qr),
+                            Modifier.align(Alignment.CenterHorizontally)
+                                .fillMaxWidth()
+                                .aspectRatio(1f),
+                        )
                     }
                     Text(stringResource(R.string.hotspot_qr_hint))
                 }

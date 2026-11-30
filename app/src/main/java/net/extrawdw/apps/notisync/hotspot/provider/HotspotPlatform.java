@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.net.TetheringInterface;
 import android.net.TetheringManager;
+import android.net.wifi.SoftApConfiguration;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -65,19 +66,20 @@ final class HotspotPlatform implements AutoCloseable {
 
     private int apState() throws Exception { return (Integer) invoke(wifi, "getWifiApState"); }
 
+    @SuppressWarnings("deprecation") // getSsid() preserves the string representation sent to peers.
     Bundle query() throws Exception {
         if (!initial.await(5, TimeUnit.SECONDS)) return failure("TIMEOUT", null);
         Bundle result = new Bundle();
         result.putString("result", "OK");
         result.putInt("apState", apState());
         result.putBoolean("wifiTethered", wifiTethered);
-        Object config = invoke(wifi, "getSoftApConfiguration");
+        SoftApConfiguration config = (SoftApConfiguration) invoke(wifi, "getSoftApConfiguration");
         if (config != null) {
-            result.putString("ssid", (String) invoke(config, "getSsid"));
-            String password = (String) invoke(config, "getPassphrase");
+            result.putString("ssid", config.getSsid());
+            String password = config.getPassphrase();
             if (password != null && !password.isEmpty() && !password.equals("*")) result.putString("psk", password);
-            result.putInt("securityType", (Integer) invoke(config, "getSecurityType"));
-            result.putBoolean("hiddenSsid", (Boolean) invoke(config, "isHiddenSsid"));
+            result.putInt("securityType", config.getSecurityType());
+            result.putBoolean("hiddenSsid", config.isHiddenSsid());
         }
         return result;
     }
