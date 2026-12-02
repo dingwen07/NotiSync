@@ -10,11 +10,9 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -87,15 +85,10 @@ internal fun <T> AdaptiveDetailLayout(
     paneTitle: String = "",
     directive: PaneScaffoldDirective = calculatePaneScaffoldDirective(currentWindowAdaptiveInfoV2()),
     detail: @Composable (T) -> Unit,
-    list: @Composable () -> Unit,
+    list: @Composable (supportsTwoPanes: Boolean) -> Unit,
 ) {
-    // Own horizontal safety once for the whole split, including the divider's end anchors.
-    // Otherwise each pane repeats a landscape cutout inset at its interior edge as well.
-    val paneInsets = if (directive.maxHorizontalPartitions > 1) {
-        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-    } else WindowInsets(0)
-    BoxWithConstraints(modifier.fillMaxSize().windowInsetsPadding(paneInsets)) {
-        // A parent pane (Devices/Pairing) can be narrower than the activity window.
+    BoxWithConstraints(modifier.fillMaxSize().horizontalPanePadding()) {
+        // Use the usable width assigned by the parent, including when nested inside Devices.
         val wide = directive.maxHorizontalPartitions > 1 &&
             maxWidth >= directive.defaultPanePreferredWidth * 2 + directive.horizontalPartitionSpacerSize
         // Nav3 retains decorated entry content by key. Read the current presentation/content from
@@ -227,7 +220,7 @@ internal fun <T> AdaptiveDetailLayout(
                             windowWidthPx.value, coveringEnabled,
                             { dragging.value || contentDragging.value || contentDrag.isSettling }, { anchoredWidth(true) },
                             restoreSplitWidth = true,
-                        ) { currentList.value() }
+                        ) { currentList.value(currentWide.value) }
                     }
                 } else {
                     NavEntry(key, metadata = SupportingPaneSceneStrategy.supportingPane() + paneMotion) {
@@ -335,11 +328,14 @@ private fun InlineDetailSurface(
 ) {
     val close = LocalDetailPaneBack.current ?: onDismiss
     val title = LocalDetailPaneTitle.current
+    val insets = rememberPaneWindowInsets()
     Scaffold(
         modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = insets,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         topBar = {
             if (showPaneHeader) TopAppBar(
+                windowInsets = insets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {

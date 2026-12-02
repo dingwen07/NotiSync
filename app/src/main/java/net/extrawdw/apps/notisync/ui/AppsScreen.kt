@@ -17,11 +17,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.lazy.items
@@ -244,9 +249,10 @@ fun AppsScreen(
                 }
             }
         },
-    ) {
+    ) { supportsTwoPanes ->
         AppListScaffold(
             title = stringResource(R.string.tab_apps),
+            supportsTwoPanes = supportsTwoPanes,
             searchBar = { modifier, compact ->
                 AppListSearchBar(
                     state = searchState,
@@ -261,7 +267,10 @@ fun AppsScreen(
                 )
             },
         ) { padding, searchBar ->
-            BoxWithConstraints(Modifier.fillMaxSize().padding(padding.topAndSides()).consumeWindowInsets(padding)) {
+            BoxWithConstraints(
+                Modifier.fillMaxSize().padding(padding.topAndSides()).consumeWindowInsets(padding)
+                    .windowInsetsPadding(WindowInsets.ime.only(WindowInsetsSides.Bottom)),
+            ) {
                 val scrollAccessNotice = maxHeight < 480.dp
                 Column(Modifier.fillMaxSize()) {
                     if (!permissions.listenerEnabled && !scrollAccessNotice) {

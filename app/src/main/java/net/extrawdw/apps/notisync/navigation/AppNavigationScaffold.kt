@@ -19,7 +19,6 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.WideNavigationRail
-import androidx.compose.material3.WideNavigationRailDefaults
 import androidx.compose.material3.WideNavigationRailState
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldLayout
@@ -37,6 +36,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import net.extrawdw.apps.notisync.ui.rememberPaneWindowInsets
 
 @Composable
 internal fun AppNavigationScaffold(
@@ -58,7 +58,7 @@ internal fun AppNavigationScaffold(
         return
     }
 
-    val railInsets = WideNavigationRailDefaults.windowInsets
+    val railInsets = rememberPaneWindowInsets().only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val horizontalRailInsets = with(density) {
@@ -101,7 +101,7 @@ internal fun AppNavigationScaffold(
                 )
             },
         ) {
-            Box(Modifier.consumeWindowInsets(WideNavigationRailDefaults.windowInsets.only(WindowInsetsSides.Start))) {
+            Box(Modifier.consumeWindowInsets(railInsets.only(WindowInsetsSides.Start))) {
                 content()
             }
         }

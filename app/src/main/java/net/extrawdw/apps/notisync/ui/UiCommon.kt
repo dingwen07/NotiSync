@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Card
@@ -98,10 +100,13 @@ internal fun NotiScaffold(
     titleTrailingContent: (@Composable RowScope.() -> Unit)? = null,
     content: @Composable (PaddingValues) -> Unit,
 ) {
+    val insets = rememberPaneWindowInsets()
     Scaffold(
         modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = insets,
         topBar = {
             TopAppBar(
+                windowInsets = insets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
                 title = {
                     if (titleTrailingContent == null) {
                         Text(title)

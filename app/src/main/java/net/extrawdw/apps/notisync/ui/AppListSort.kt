@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import net.extrawdw.apps.notisync.R
 
@@ -72,6 +73,7 @@ internal class AppSection<T>(val key: String, val title: String, val items: List
 @Composable
 internal fun AppListScaffold(
     title: String,
+    supportsTwoPanes: Boolean = false,
     searchBar: @Composable (Modifier, Boolean) -> Unit,
     content: @Composable (PaddingValues, @Composable () -> Unit) -> Unit,
 ) {
@@ -81,8 +83,9 @@ internal fun AppListScaffold(
         movableContentOf<Modifier, Boolean> { modifier, compact -> currentSearchBar(modifier, compact) }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        // Use this pane's constraints, not the activity width: Apps can share a window with details.
-        val inlineSearch = maxWidth >= 600.dp
+        // While a detail opens, keep the same field in the app bar and let its row resize
+        // with the divider. Standalone compact screens keep the full-width search row.
+        val inlineSearch = supportsTwoPanes || maxWidth >= 600.dp
         NotiScaffold(
             title = title,
             titleTrailingContent = if (inlineSearch) {
@@ -132,10 +135,10 @@ internal fun AppListSearchBar(
         OutlinedTextField(
             state = state,
             textStyle = textStyle,
-            placeholder = { Text(placeholder) },
+            placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             leadingIcon = { Icon(SearchIcon, contentDescription = null) },
-            trailingIcon = {
-                if (state.text.isNotEmpty()) {
+            trailingIcon = if (state.text.isEmpty()) null else {
+                {
                     IconButton(onClick = { state.clearText() }) {
                         Icon(
                             CloseIcon,

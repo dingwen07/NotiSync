@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DrawerValue
@@ -51,6 +49,8 @@ import net.extrawdw.apps.notisync.R
 import net.extrawdw.apps.notisync.Route
 import net.extrawdw.apps.notisync.isOn
 import net.extrawdw.apps.notisync.ui.LocalFeatureDrawerOpener
+import net.extrawdw.apps.notisync.ui.LocalPaneWindowInsets
+import net.extrawdw.apps.notisync.ui.rememberPaneWindowInsets
 import net.extrawdw.apps.notisync.ui.icons.material.outlined.edit as EditIcon
 import net.extrawdw.apps.notisync.ui.icons.material.outlined.info as InfoIcon
 import net.extrawdw.apps.notisync.ui.icons.material.outlined.menu as MenuIcon
@@ -79,7 +79,7 @@ internal fun AppNavigationShell(
     val paneDirective = calculatePaneScaffoldDirective(adaptiveInfo)
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
-    val safeInsets = WindowInsets.safeDrawing
+    val safeInsets = rememberPaneWindowInsets()
     val safeWindowWidth = with(density) {
         (LocalWindowInfo.current.containerSize.width - safeInsets.getLeft(density, layoutDirection) -
             safeInsets.getRight(density, layoutDirection)).toDp()
@@ -282,6 +282,7 @@ internal fun AppNavigationShell(
         },
     ) {
         CompositionLocalProvider(
+            LocalPaneWindowInsets provides safeInsets,
             // On tablets the hamburger belongs to the rail header, not the page's top app bar.
             LocalFeatureDrawerOpener provides if (suiteIsDrawer || suiteIsRail) null else ({
                 drawerScope.launch { featureDrawerState.open() }
