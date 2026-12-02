@@ -1,3 +1,6 @@
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
+import com.google.gms.googleservices.GoogleServicesPlugin
+import com.google.gms.googleservices.GoogleServicesTask
 import java.util.Properties
 
 plugins {
@@ -11,8 +14,26 @@ plugins {
     alias(libs.plugins.firebase.perf)
 }
 
+val optimizedModule = project.name == "app-optimized"
+val appDir = rootProject.file("app")
+
+if (optimizedModule) {
+    androidComponents {
+        beforeVariants(selector().withBuildType("debug")) { it.enable = false }
+        onVariants(selector().withBuildType("release")) {
+            tasks.named<GoogleServicesTask>("processReleaseGoogleServices") {
+                googleServicesJsonFiles.set(GoogleServicesPlugin.getJsonFiles("release", emptyList(), appDir))
+            }
+        }
+    }
+}
+
 room3 {
-    schemaDirectory("$projectDir/schemas")
+    if (optimizedModule) {
+        schemaDirectory(layout.buildDirectory.dir("schemas"))
+    } else {
+        schemaDirectory("$projectDir/schemas")
+    }
 }
 
 val localProperties = Properties().apply {
@@ -40,9 +61,17 @@ android {
         buildConfigField("boolean", "ENABLE_ROTATION", enableRotation.toString())
     }
 
+    if (optimizedModule) {
+        sourceSets.configureEach { setRoot(appDir.resolve("src/$name").path) }
+    }
+
     buildTypes {
         debug { }
         release {
+            if (optimizedModule) {
+                signingConfig = signingConfigs.getByName("debug")
+                configure<CrashlyticsExtension> { mappingFileUploadEnabled = false }
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -176,11 +205,13 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
-    androidTestImplementation(platform(libs.androidx.compose.bom))
-    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
-    androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.room3.testing)
+    if (!optimizedModule) {
+        androidTestImplementation(platform(libs.androidx.compose.bom))
+        androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+        androidTestImplementation(libs.androidx.espresso.core)
+        androidTestImplementation(libs.androidx.junit)
+        androidTestImplementation(libs.androidx.room3.testing)
+    }
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

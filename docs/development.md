@@ -41,6 +41,11 @@ Find the APK under `app/build/outputs/apk/debug/`. For a release artifact, use `
 or `:app:bundleRelease` and supply your own Android signing configuration. A debug build does not
 inherit the published app's signing identity or attestation configuration.
 
+For local R8 testing, sync Gradle and run `app-optimized` in Android Studio, or build the APK
+with `./gradlew :app-optimized:assembleRelease`. It uses the release code, resource shrinking,
+and Play Integrity App Check provider. It shares the package ID, version, and debug signing key
+with `:app:assembleDebug`, so you can switch between the two builds in place.
+
 ## iOS
 
 Use macOS and Xcode with SDK support for the project, plus JDK 21 for the shared protocol build.

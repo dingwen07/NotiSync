@@ -44,6 +44,8 @@ include(":notisync-ssh-agent")
 include(":notisyncd")
 include(":server")
 
-// Android clients, with separate application IDs and shared sources.
+// :app-optimized runs the main app's release build locally. :app-debug has its own application ID.
 include(":app")
+include(":app-optimized")
+project(":app-optimized").buildFileName = "../app/build.gradle.kts"
 include(":app-debug")
