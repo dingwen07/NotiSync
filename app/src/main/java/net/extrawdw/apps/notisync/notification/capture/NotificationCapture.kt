@@ -27,6 +27,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,7 +54,11 @@ import net.extrawdw.notisync.protocol.MediaCustomAction
 import net.extrawdw.notisync.protocol.MirrorCategory
 import net.extrawdw.notisync.protocol.MirrorImportance
 import net.extrawdw.notisync.protocol.NotificationStyle
+import net.extrawdw.notisync.protocol.ProtocolCodec
 import net.extrawdw.notisync.protocol.NotificationAction
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
@@ -410,7 +416,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
      * Keys of notifications we actually mirrored. We sync a dismissal only for these, so a
      * not-enabled app's dismissal is never sent, and grouped/child dismissals are caught regardless
      * of the exact removal reason. Listener callbacks run on the main thread; the set is in-memory
-     * and repopulated from active notifications on (re)connect.
+     * and restored from per-key sent history on (re)connect.
      */
     private val mirroredKeys = java.util.Collections.synchronizedSet(HashSet<String>())
 
@@ -418,17 +424,15 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
      *  Their removals clear dedup state but do not sync dismissals; child removals carry the user action. */
     private val mirroredSummaryKeys = java.util.Collections.synchronizedSet(HashSet<String>())
 
-    /**
-     * Last content signature sent per source key. Lets us skip identical re-posts — listener-reconnect
-     * backfill (onListenerConnected) and source-app updates/replaces both re-fire onNotificationPosted
-     * with unchanged content. Bounded LRU. Cleared on a real user dismissal so a later identical
-     * re-post still re-mirrors.
-     */
-    private val lastSentSignature: MutableMap<String, Int> = java.util.Collections.synchronizedMap(
+    /** Preserve baseline live dedup even when an attempt fails; a fresh listener may retry it. */
+    private val lastAttemptSignature: MutableMap<String, Int> = java.util.Collections.synchronizedMap(
         object : java.util.LinkedHashMap<String, Int>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: Map.Entry<String, Int>): Boolean = size > 512
         }
     )
+
+    /** Initial sends are chained per key; removal waits for the chain before checking sent eligibility. */
+    private val pendingInitialSends = ConcurrentHashMap<String, Job>()
 
     /**
      * Source group child captures whose graphics/send work is still in flight. Alert-capable source summaries
@@ -439,6 +443,9 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
 
     /** Live MediaSession callbacks for mirrored media notifications, keyed by source notification key. */
     private val mediaSessionTrackers = ConcurrentHashMap<String, MediaSessionTracker>()
+
+    /** Tokens invalidate initial-send registrations when removal or teardown runs first on main. */
+    private val pendingMediaRegistrations = ConcurrentHashMap<String, Any>()
 
     /** One pending media-session re-capture per source key, latest wins (see [scheduleMediaRecapture]). */
     private val mediaRecaptures = ConcurrentHashMap<String, Runnable>()
@@ -506,13 +513,14 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         app.runWhenGraphReady { graph ->
             graph.mirrorEngine?.originalCanceler = this
             graph.mirrorEngine?.originalActionPerformer = this
-            // Backfill on (re)connect, but don't RE-send notifications we already mirrored before a restart
-            // (e.g. after a NotiSync update). They're still registered so their dismissals sync — only the
-            // SEND is gated by the persisted high-water mark of mirrored post times.
+            // Normalize reconnect snapshots on the callback thread, sharing live-post ordering.
             graph.scope.launch {
                 val cutoff = runCatching { graph.settings.lastSeenPostTime() }.getOrDefault(0L)
-                runCatching { activeNotifications }.getOrNull()
-                    ?.forEach { handlePosted(it, cutoff, graph) }
+                withContext(Dispatchers.Main.immediate) {
+                    val active = runCatching { activeNotifications }.getOrNull() ?: return@withContext
+                    graph.settings.notificationCaptureHistory.retain(active.map { it.key }.toSet() + pendingInitialSends.keys + pendingDismissals.keys)
+                    active.forEach { handlePosted(it, isBackfill = true, graph, legacyCutoff = cutoff) }
+                }
             }
         }
     }
@@ -532,7 +540,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         // A (re)post cancels any pending debounced dismissal for this key — it's an update, not removal.
         pendingDismissals.remove(sbn.key)?.cancel()
         val graph = app.graphIfReady ?: return // onListenerConnected backfill covers posts during init.
-        handlePosted(sbn, backfillCutoff = null, graph)
+        handlePosted(sbn, isBackfill = false, graph)
     }
 
     override fun onNotificationRemoved(
@@ -546,28 +554,26 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         // the keys here would misclassify its eventual re-post as a FIRST post (a duplicate alert to peers
         // instead of an in-place update).
         if (reason !in dismissReasons) return
-        val wasMirrored = mirroredKeys.remove(sbn.key)
-        val wasMirroredSummary = mirroredSummaryKeys.remove(sbn.key)
-        if (wasMirroredSummary) {
-            lastSentSignature.remove(sbn.key)
-            return
-        }
-        if (!wasMirrored) {
-            // Removal of something we didn't mirror: a not-enabled app, or a child transiently filtered
-            // at post time. Logged to surface the latter during on-device testing.
-            Log.d(TAG, "skip dismissal for unmirrored key reason=$reason pkg=${sbn.packageName}")
-            return
-        }
         val graph = app.graphIfReady ?: return
         val eng = graph.mirrorEngine ?: return
         val clientId = graph.clientId ?: return
+        val initialSend = pendingInitialSends[sbn.key]
         // Debounce: apps that update by cancel+repost re-post within the window, which cancels this
         // (see onNotificationPosted). Only a genuine removal commits the dismissal + clears the dedup
         // signature, so cancel+repost of identical content neither flickers nor leaves a stale mirror.
         val job = graph.scope.launch {
             delay(DISMISS_DEBOUNCE_MS)
+            initialSend?.join()
             pendingDismissals.remove(sbn.key)
-            lastSentSignature.remove(sbn.key)
+            val persisted = graph.settings.notificationCaptureHistory.get(sbn.key)
+            val isSummary = sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0 &&
+                sbn.notification.category != Notification.CATEGORY_CALL &&
+                sbn.notification.extras.getString(Notification.EXTRA_TEMPLATE) != CALL_STYLE_TEMPLATE
+            val wasMirrored = mirroredKeys.remove(sbn.key) ||
+                (!isSummary && persisted?.sent == true && persisted.postTime == sbn.postTime)
+            mirroredSummaryKeys.remove(sbn.key)
+            graph.settings.notificationCaptureHistory.remove(sbn.key)
+            lastAttemptSignature.remove(sbn.key)
             // Ongoing-update throttle state is per source key; drop it and cancel any pending trailing flush so
             // a stale quiet update can't fire after the notification is gone.
             ongoingLastSentAt.remove(sbn.key)
@@ -578,7 +584,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             // Guard only the send, not the debounce delay above (which must stay cancellable so a
             // cancel+repost aborts cleanly): a re-attestation in cooldown throws, and this bare launch
             // would otherwise surface it as an uncaught exception that crashes the scope.
-            runCatching { eng.dismissLocal(clientId, sbn.key) }
+            if (wasMirrored) runCatching { eng.dismissLocal(clientId, sbn.key) }
         }
         pendingDismissals.put(sbn.key, job)?.cancel()
     }
@@ -685,7 +691,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             mediaRecaptures.remove(key)
             val graph = app.graphIfReady ?: return@Runnable
             runCatching { getActiveNotifications(arrayOf(key))?.firstOrNull() }.getOrNull()
-                ?.let { handlePosted(it, backfillCutoff = null, graph) }
+                ?.let { handlePosted(it, isBackfill = false, graph) }
         }
         mediaRecaptures.put(key, echo)?.let(mainHandler::removeCallbacks)
         mainHandler.postDelayed(echo, delayMs)
@@ -731,6 +737,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
     }
 
     private fun untrackMediaSession(key: String) {
+        pendingMediaRegistrations.remove(key)
         mediaRecaptures.remove(key)?.let(mainHandler::removeCallbacks)
         mediaSessionTrackers.remove(key)?.let { tracker ->
             runCatching { tracker.controller.unregisterCallback(tracker.callback) }
@@ -751,6 +758,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
     }
 
     private fun cleanupMediaTracking() {
+        pendingMediaRegistrations.clear()
         if (volumeReceiverRegistered) {
             runCatching { unregisterReceiver(volumeChangedReceiver) }
             volumeReceiverRegistered = false
@@ -864,7 +872,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
         }
 
-    private fun handlePosted(sbn: StatusBarNotification, backfillCutoff: Long?, graph: AppGraph) {
+    private fun handlePosted(sbn: StatusBarNotification, isBackfill: Boolean, graph: AppGraph, legacyCutoff: Long = 0L) {
         if (sbn.packageName == packageName) return                              // never mirror ourselves
         val n = sbn.notification
         val isGroupSummary = n.flags and Notification.FLAG_GROUP_SUMMARY != 0
@@ -932,23 +940,57 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             }
         }
 
-        val isMediaPlayback = captured.isMediaPlaybackStyle()
-        if (isMediaPlayback) trackMediaSession(sbn) else untrackMediaSession(sbn.key)
-
+        val history = graph.settings.notificationCaptureHistory
         val signature = captureSignature(captured)
-        // Register only once content is non-blank (a blank capture is never mirrored, so it must not be
-        // registered — otherwise its later removal would propagate a dismissal for something peers never
-        // saw). Always register even when we won't re-send, so dismissals still sync and live dedup works.
-        // First-seen vs update, decided BEFORE registering the key below. An ongoing key's FIRST post takes the
-        // normal alerting NOTIFICATION path; its later updates are throttled + delivered quietly (see below).
-        val firstSeen = sbn.key !in mirroredKeys && sbn.key !in mirroredSummaryKeys
-        if (captured.isGroupSummary) mirroredSummaryKeys.add(sbn.key) else mirroredKeys.add(sbn.key)
-        val unchanged = lastSentSignature.put(sbn.key, signature) == signature
-        // Skip the SEND for identical re-posts, and for backfilled notifications we already mirrored
-        // before a restart (postTime at/under the persisted high-water mark).
-        if (unchanged) return
-        if (backfillCutoff != null && sbn.postTime <= backfillCutoff) return
-        graph.settings.updateLastSeenPostTime(sbn.postTime)
+        // Changed content on an untracked newer post must not inherit a missed removal's sent state.
+        // shortcut: key reuse with identical content is indistinguishable from an update; keep its decision.
+        val stored = history.get(sbn.key)
+        if (stored != null && stored.postTime < sbn.postTime && stored.signature != signature &&
+            sbn.key !in mirroredKeys && sbn.key !in mirroredSummaryKeys && !pendingInitialSends.containsKey(sbn.key)
+        ) history.remove(sbn.key)
+        var previous = history.get(sbn.key)
+        if (isBackfill && previous == null && sbn.postTime <= legacyCutoff) {
+            // The old version has only a watermark: preserve its suppression and dismissal behavior.
+            history.observe(sbn.key, sbn.postTime)
+            history.sent(sbn.key)
+            previous = history.get(sbn.key)
+        }
+        val alreadyHandledBackfill = isBackfill && previous != null && sbn.postTime <= previous.postTime
+        if (previous?.sent == true) {
+            if (isGroupSummary && !isCall) mirroredSummaryKeys.add(sbn.key) else mirroredKeys.add(sbn.key)
+        }
+        if (alreadyHandledBackfill && !previous.sent) {
+            previous.signature?.let { lastAttemptSignature[sbn.key] = it }
+            return
+        }
+        val scheduleAllows = graph.notificationSchedules.isAllowed(sbn.packageName) &&
+            (!isBackfill || graph.notificationSchedules.isAllowed(
+                sbn.packageName,
+                LocalDateTime.ofInstant(
+                    Instant.ofEpochMilli(sbn.postTime), ZoneId.systemDefault(),
+                ),
+            ))
+
+        // Persist schedule drops separately from retryable attempts. Use the encoded
+        // fields for a stable signature across processes (enum object hash codes are process-local).
+        history.observe(sbn.key, sbn.postTime, signature, consumed = !scheduleAllows || previous?.sent == true ||
+            (previous?.signature == signature && previous.consumed))
+        if (!scheduleAllows && !alreadyHandledBackfill) {
+            ongoingPending.remove(sbn.key)
+            ongoingFlushJobs.remove(sbn.key)?.cancel()
+            untrackMediaSession(sbn.key)
+            return
+        }
+        val isMediaPlayback = captured.isMediaPlaybackStyle()
+        if (isMediaPlayback && scheduleAllows) {
+            if (previous?.sent == true) trackMediaSession(sbn)
+        } else untrackMediaSession(sbn.key)
+        val initialSend = pendingInitialSends[sbn.key]
+        val firstSeen = sbn.key !in mirroredKeys && sbn.key !in mirroredSummaryKeys && initialSend == null
+        val unchanged = lastAttemptSignature.put(sbn.key, signature) == signature
+        if (unchanged || (previous?.signature == signature && (previous.consumed || initialSend != null)) ||
+            alreadyHandledBackfill
+        ) return
 
         // In-place UPDATE: media playback updates (even from clearable/non-ongoing rows) and platform-ongoing
         // notification updates refresh an existing mirror instead of posting a second alert. Media chooses
@@ -987,6 +1029,8 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
                     val update = captured.withUpdatePostTime(sbn.key)
                     graph.scope.launch {
                         runCatching {
+                            initialSend?.join()
+                            if (history.get(sbn.key)?.sent != true) return@runCatching
                             val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
                             eng.sendOngoingUpdatePrompt(withGraphics, allowIos)
                         }
@@ -995,6 +1039,8 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
                 }
                 val update = captured.withUpdatePostTime(sbn.key)
                 throttleOngoingUpdate(sbn.key, MEDIA_UPDATE_THROTTLE_MS, graph.scope) {
+                    initialSend?.join()
+                    if (history.get(sbn.key)?.sent != true) return@throttleOngoingUpdate
                     val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
                     eng.sendNotificationQuiet(withGraphics)
                 }
@@ -1010,6 +1056,8 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
                 val update = captured.withUpdatePostTime(sbn.key)
                 graph.scope.launch {
                     runCatching {
+                        initialSend?.join()
+                        if (history.get(sbn.key)?.sent != true) return@runCatching
                         val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
                         eng.sendOngoingUpdatePrompt(withGraphics, allowIos = false)
                     }
@@ -1025,6 +1073,8 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             }
             val update = captured.withUpdatePostTime(sbn.key)
             throttleOngoingUpdate(sbn.key, intervalMs, graph.scope) {
+                initialSend?.join()
+                if (history.get(sbn.key)?.sent != true) return@throttleOngoingUpdate
                 val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
                 eng.sendNotificationQuiet(withGraphics)
             }
@@ -1046,24 +1096,40 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         // The group this send registers under as a pending child (non-summary captures only), so an
         // alert-carrier summary for the same group can wait for it. Null for summaries and ungrouped posts.
         val pendingChildKey = if (captured.isGroupSummary) null else sourceGroupKey(captured)
+        val previousSend = pendingInitialSends[sbn.key]
+        val mediaRegistration = if (isMediaPlayback) Any().also {
+            pendingMediaRegistrations[sbn.key] = it
+        } else null
         val sendJob = graph.scope.launch(start = CoroutineStart.LAZY) {
             // Guard the whole send: a re-attestation in cooldown throws (see BrokerClient.bearerToken),
             // and this bare launch would otherwise surface it as an uncaught exception that crashes the
-            // scope. attach() can throw too (it uploads private graphics via the same authed path). A
-            // dropped mirror is re-delivered by the live socket / relay drain backstop.
+            // scope. attach() can throw too (it uploads private graphics via the same authed path).
+            // Only schedule rejection consumes an unsuccessful attempt; transport failures remain retryable.
             try {
                 runCatching {
+                    previousSend?.join()
                     waitForGroupChildIfSummary(captured, captureSpan)
                     val graphicsStartNanos = System.nanoTime()
                     val withGraphics = pipeline?.attach(sbn, captured) ?: captured
                     captureSpan.metric("graphics_ms", (System.nanoTime() - graphicsStartNanos) / 1_000_000)
-                    eng.captureLocal(withGraphics, excludeIos = excludeIos, span = captureSpan)
+                    if (eng.captureLocal(withGraphics, excludeIos = excludeIos, span = captureSpan,
+                            onScheduleBlocked = { history.consume(sbn.key) }) > 0) {
+                        history.sent(sbn.key)
+                        if (mediaRegistration != null) withContext(Dispatchers.Main.immediate) {
+                            // Check and registration share the listener thread with removal and teardown.
+                            if (pendingMediaRegistrations[sbn.key] === mediaRegistration) trackMediaSession(sbn)
+                        }
+                        if (captured.isGroupSummary) mirroredSummaryKeys.add(sbn.key) else mirroredKeys.add(sbn.key)
+                    }
                 }
             } finally {
+                mediaRegistration?.let { pendingMediaRegistrations.remove(sbn.key, it) }
+                pendingInitialSends.remove(sbn.key, coroutineContext.job)
                 pendingChildKey?.let { pendingGroupChildSends.remove(it, coroutineContext.job) }
                 captureSpan.stop()
             }
         }
+        pendingInitialSends[sbn.key] = sendJob
         pendingChildKey?.let { pendingGroupChildSends[it] = sendJob }
         sendJob.start()
     }
@@ -1135,9 +1201,9 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             // SUMMARY-behavior apps may re-alert with byte-identical summary text/counts while the child row is
             // force-silent on receivers. Keep postTime in the summary signature so each source alert carrier is
             // forwarded even when its visible text did not change.
-            captured.hashCode()
+            ProtocolCodec.encodeToCbor(captured).contentHashCode()
         } else {
-            captured.copy(postTime = 0L).hashCode()
+            ProtocolCodec.encodeToCbor(captured.copy(postTime = 0L)).contentHashCode()
         }
 
     private fun sourceGroupKey(captured: CapturedNotification): PendingGroupKey? =

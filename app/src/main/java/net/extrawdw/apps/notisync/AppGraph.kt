@@ -56,6 +56,7 @@ import net.extrawdw.apps.notisync.data.ActivityText
 import net.extrawdw.apps.notisync.data.AndroidActivityText
 import net.extrawdw.apps.notisync.data.AppConfigRepository
 import net.extrawdw.apps.notisync.data.AppSelectionRepository
+import net.extrawdw.apps.notisync.data.NotificationScheduleStore
 import net.extrawdw.apps.notisync.data.NotificationFilterStore
 import net.extrawdw.apps.notisync.data.NotificationForwardingStore
 import net.extrawdw.apps.notisync.data.SettingsRepository
@@ -270,6 +271,9 @@ class AppGraph(private val app: Application) {
     /** Notification-suppression filters peers asked this device to apply (DATA_SYNC FILTER), keyed by requester. */
     lateinit var notificationFilters: NotificationFilterStore
         private set
+    lateinit var notificationSchedules: NotificationScheduleStore
+        private set
+
     lateinit var notificationForwarding: NotificationForwardingStore
         private set
     lateinit var transport: BrokerClient
@@ -430,6 +434,7 @@ class AppGraph(private val app: Application) {
         appConfig = AppConfigRepository(scope, operationalApplicationState)
         notificationFilters = NotificationFilterStore(scope, operationalApplicationState)
         notificationForwarding = NotificationForwardingStore(ds)
+        notificationSchedules = NotificationScheduleStore(ds)
         screenMirrorAuthorizations = ScreenMirrorAuthorizationStore(operationalApplicationState)
         screenMirrorCodecPreferences = ScreenMirrorCodecPreferenceStore(operationalApplicationState)
         screenViewerToolbarPreferences = ScreenViewerToolbarPreferenceStore(ds)
@@ -820,6 +825,7 @@ class AppGraph(private val app: Application) {
             lifecycleStore = messageStore,
             notificationFilters = notificationFilters, // honor peers' suppression requests when forwarding
             notificationForwarding = notificationForwarding,
+            notificationSchedules = notificationSchedules,
         )
         mirrorEngine = mirror
         // iOS notification bridge (ANCS over BLE): a discovered-app registry (per-bundle-id opt-in) and the

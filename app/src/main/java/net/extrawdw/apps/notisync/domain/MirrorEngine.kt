@@ -10,6 +10,7 @@ import net.extrawdw.apps.notisync.data.ActivityEvent
 import net.extrawdw.apps.notisync.data.ActivityLog
 import net.extrawdw.apps.notisync.data.ActivityText
 import net.extrawdw.apps.notisync.data.NotificationFilterStore
+import net.extrawdw.apps.notisync.data.NotificationScheduleStore
 import net.extrawdw.apps.notisync.data.NotificationForwardingStore
 import net.extrawdw.notisync.peer.foundation.SendPolicy
 import net.extrawdw.notisync.peer.transport.ifKnown
@@ -33,6 +34,10 @@ import net.extrawdw.notisync.protocol.OriginPlatform
 import net.extrawdw.notisync.protocol.PrivateAssetRef
 import net.extrawdw.notisync.protocol.ProtocolCodec
 import net.extrawdw.notisync.protocol.Urgency
+
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /** Renders / clears mirrored notifications. Implemented by the notification layer. */
 /** Which render in a mirror's lifecycle this is — the segmentation axis for `mirror_render` latency: an
@@ -145,6 +150,7 @@ class MirrorEngine(
     private val notificationFilters: NotificationFilterStore? = null,
     /** Local per-destination forwarding controls; never applied to filter sync or other features. */
     private val notificationForwarding: NotificationForwardingStore? = null,
+    private val notificationSchedules: NotificationScheduleStore? = null,
 ) {
     @Volatile
     var originalCanceler: OriginalCanceler? = null
@@ -257,7 +263,12 @@ class MirrorEngine(
         notif: CapturedNotification,
         excludeIos: Boolean = false,
         span: PerfSpan? = null,
+        onScheduleBlocked: () -> Unit = {},
     ): Int {
+        if (!scheduleAllows(notif)) {
+            onScheduleBlocked()
+            return 0
+        }
         val excluded = excludedNotificationRecipients(notif)
         val scope = notificationRecipients(notif, excluded, excludeIos)
         val payload = ProtocolCodec.encodeToCbor(notif)
@@ -267,7 +278,7 @@ class MirrorEngine(
         val n = channel.send(MessageType.NOTIFICATION, payload, scope, Urgency.HIGH)
         span?.metric("send_ms", (System.nanoTime() - sendStartNanos) / 1_000_000)
         span?.metric("recipient_count", n.toLong())
-        rememberTitle(notif)
+        if (n > 0) rememberTitle(notif)
         if (n > 0 && !notif.isGroupSummary) activityLog.add(
             ActivityEvent.Kind.SENT,
             originTitle(notif),
@@ -276,6 +287,12 @@ class MirrorEngine(
         )
         return n
     }
+
+    private fun scheduleAllows(notif: CapturedNotification): Boolean =
+        notif.originPlatform != OriginPlatform.ANDROID_LOCAL || notificationSchedules?.isAllowed(
+            notif.packageName,
+            LocalDateTime.ofInstant(Instant.ofEpochMilli(now()), ZoneId.systemDefault()),
+        ) != false
 
     /** A remote filter update can never override a local forwarding opt-out. */
     private fun excludedNotificationRecipients(notif: CapturedNotification): Set<ClientId> =
@@ -332,6 +349,7 @@ class MirrorEngine(
      * a matching notification is still dropped, exactly as in [captureLocal].
      */
     suspend fun sendNotificationQuiet(notif: CapturedNotification): Int {
+        if (!scheduleAllows(notif)) return 0
         val excluded = excludedNotificationRecipients(notif)
         val payload = ProtocolCodec.encodeToCbor(DataSync(DataSyncKind.NOTIFICATION, notification = notif))
         val n = channel.send(
@@ -366,6 +384,7 @@ class MirrorEngine(
      * Returns the recipient count.
      */
     suspend fun sendOngoingUpdatePrompt(notif: CapturedNotification, allowIos: Boolean): Int {
+        if (!scheduleAllows(notif)) return 0
         val excluded = excludedNotificationRecipients(notif)
         val marked = notif.copy(silentUpdate = true)
         val recipients = Recipients.OwnMeshFiltered(
