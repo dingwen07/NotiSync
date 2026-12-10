@@ -75,6 +75,10 @@ import net.extrawdw.apps.notisync.ui.icons.material.outlined.chevron_right as Ch
 @Composable
 fun SettingsScreen(onOpenAbout: () -> Unit) {
     val graph = rememberGraph()
+    var showSchedules by rememberSaveable { mutableStateOf(false) }
+    if (showSchedules) {
+        NotificationSchedulesScreen(onDismiss = { showSchedules = false })
+    }
     var showDesktopApplications by rememberSaveable { mutableStateOf(false) }
     if (showDesktopApplications) {
         DesktopApplicationRegistryScreen(onDismiss = { showDesktopApplications = false })
@@ -185,6 +189,13 @@ fun SettingsScreen(onOpenAbout: () -> Unit) {
                 )
             }
             item { SettingsSectionHeader(R.string.settings_section_notifications) }
+            item {
+                ListItem(
+                    modifier = Modifier.clickable { showSchedules = true },
+                    supportingContent = { Text(stringResource(R.string.schedules_settings_hint)) },
+                    trailingContent = { Icon(ChevronRightIcon, contentDescription = null) },
+                ) { Text(stringResource(R.string.schedules_title)) }
+            }
             item {
                 ToggleRow(
                     stringResource(R.string.settings_call_ringer),

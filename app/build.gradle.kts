@@ -204,6 +204,7 @@ dependencies {
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation(libs.kotlinx.coroutines.test)
     if (!optimizedModule) {
         androidTestImplementation(platform(libs.androidx.compose.bom))

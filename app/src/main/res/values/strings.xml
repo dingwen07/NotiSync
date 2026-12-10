@@ -1205,4 +1205,22 @@
     <string name="hotspot_show_qr">Show Wi-Fi QR code</string>
     <string name="hotspot_qr_hint">Scan this code to join the network.</string>
     <string name="hotspot_qr_close">Close</string>
+    <string name="schedules_title">Notification sending schedules</string>
+    <string name="schedules_settings_hint">Choose when Android apps can forward notifications</string>
+    <string name="schedules_explanation">Uses this device’s local time. Each app can send during any window that applies to it, including all-app windows. Apps with no applicable rules can send anytime. Existing app, channel, and device filters still apply. Notifications outside a window are dropped, never queued.</string>
+    <string name="schedules_empty">No schedules. Enabled apps can send anytime. Add a recurring window to limit sending.</string>
+    <string name="schedules_add">Add schedule</string>
+    <string name="schedules_edit">Edit schedule</string>
+    <string name="schedules_delete">Delete schedule</string>
+    <string name="schedules_start">Start: %1$s</string>
+    <string name="schedules_end">End: %1$s</string>
+    <string name="schedules_days">Repeat on</string>
+    <string name="schedules_choose_day">Select at least one weekday.</string>
+    <string name="schedules_overnight">Ends the next day. Weekdays refer to the day the window starts.</string>
+    <string name="schedules_full_day">Matching times allow 24 hours from the start time on each selected weekday.</string>
+    <string name="schedules_all_apps">All apps</string>
+    <string name="schedules_selected_apps">Selected apps: %1$d</string>
+    <string name="schedules_advanced_apps">Advanced: choose apps</string>
+    <string name="schedules_choose_app">Select at least one app, or use All apps.</string>
+    <string name="schedules_save_error">Could not save schedule changes. Please try again.</string>
 </resources>

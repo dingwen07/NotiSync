@@ -34,6 +34,8 @@ class SettingsRepository internal constructor(
     private val operationalState: OperationalApplicationState,
     private val defaultDeviceName: String = android.os.Build.MODEL.orEmpty(),
 ) {
+    val notificationCaptureHistory = NotificationCaptureHistory(store, scope)
+
     private val brokerUrlKey = stringPreferencesKey("broker_url")
     private val deviceNameKey = stringPreferencesKey("device_name")
     private val deviceNameUpdatedKey = longPreferencesKey("device_name_updated_at")
@@ -282,7 +284,7 @@ class SettingsRepository internal constructor(
         if (it[selfEpochActivatedKey] == null) it[selfEpochActivatedKey] = at
     }
 
-    /** High-water mark of post times we've mirrored — used to gate the listener backfill after a restart. */
+    /** Legacy watermark retained for storage compatibility; capture uses per-key history. */
     suspend fun lastSeenPostTime(): Long = operationalState.lastSeenPostTime()
 
     fun updateLastSeenPostTime(timeMillis: Long) {

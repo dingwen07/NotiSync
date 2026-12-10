@@ -9,6 +9,8 @@ import kotlinx.coroutines.runBlocking
 import net.extrawdw.apps.notisync.channel.InboundMessage
 import net.extrawdw.apps.notisync.data.ActivityLog
 import net.extrawdw.apps.notisync.data.NotificationFilterStore
+import net.extrawdw.apps.notisync.data.NotificationScheduleStore
+import net.extrawdw.apps.notisync.data.NotificationScheduleRule
 import net.extrawdw.apps.notisync.data.NotificationForwardingStore
 import net.extrawdw.apps.notisync.testsupport.CapturingTransport
 import net.extrawdw.apps.notisync.testsupport.FakeTrustState
@@ -69,6 +71,9 @@ class NotificationForwardingTest {
         return identity.clientId
     }
 
+    private var clock = java.time.LocalDateTime.parse("2026-12-07T08:00")
+    private var schedules: NotificationScheduleStore? = null
+
     private fun engine(forwarding: NotificationForwardingStore) = MirrorEngine(
         channel = testChannel(me, newHpke().privateKeyset, trust, transport),
         renderer = renderer,
@@ -77,6 +82,8 @@ class NotificationForwardingTest {
         scope = scope,
         notificationFilters = filters,
         notificationForwarding = forwarding,
+        notificationSchedules = schedules,
+        now = { clock.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() },
     )
 
     private fun notification(origin: OriginPlatform) = CapturedNotification(
@@ -92,6 +99,42 @@ class NotificationForwardingTest {
         postTime = 1L,
         originPlatform = origin,
     )
+
+    @Test fun schedulesDropEveryAndroidSendPathWithoutQueueingAndPreserveFilters() = runBlocking {
+        val recipient = peer()
+        val forwarding = forwardingStore()
+        schedules = NotificationScheduleStore(PreferenceDataStoreFactory.create(scope = scope) {
+            File(temporaryFolder.root, "schedules.preferences_pb")
+        })
+        schedules!!.save(NotificationScheduleRule("work", 540, 1020, setOf(1)))
+        val mirror = engine(forwarding)
+        val paths: List<suspend (CapturedNotification) -> Int> = listOf(
+            { mirror.captureLocal(it) },
+            { mirror.sendNotificationQuiet(it) },
+            { mirror.sendOngoingUpdatePrompt(it, allowIos = true) },
+        )
+        for (send in paths) assertEquals(0, send(notification(local)))
+        assertTrue(transport.sent.isEmpty())
+        // Schedules affect local Android notifications, not the iPhone bridge.
+        assertEquals(1, mirror.captureLocal(notification(iphone)))
+        transport.sent.clear()
+        clock = clock.withHour(9)
+        assertTrue(transport.sent.isEmpty()) // opening a window does not replay blocked posts
+        for (send in paths) assertEquals(1, send(notification(local)))
+        forwarding.setEnabled(recipient, local, false)
+        for (send in paths) assertEquals(0, send(notification(local)))
+        forwarding.setEnabled(recipient, local, true)
+        mirror.onFilterSync(
+            InboundMessage(recipient, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.FILTER, filter = FilterSync(listOf(NotificationFilterRule(local)), updatedAt = 1)),
+        )
+        for (send in paths) assertEquals(0, send(notification(local)))
+        transport.sent.clear()
+        clock = clock.withHour(17)
+        mirror.dismissLocal(me.clientId, "notification")
+        assertTrue(mirror.tapRemote(recipient, "remote-notification"))
+        assertEquals(listOf(MessageType.DISMISSAL, MessageType.ACTION), transport.envelopes.map { it.typ })
+    }
 
     @Test fun everyNotificationPathHonorsEachOriginAndDestinationIndependently() = runBlocking {
         val defaultOn = peer()
