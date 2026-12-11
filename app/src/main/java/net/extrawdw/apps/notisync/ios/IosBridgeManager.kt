@@ -72,7 +72,7 @@ class IosBridgeManager(
     private val mediaMirrorEnabled: () -> Boolean = { false },
     /** Seal the capture to the own mesh ([MirrorEngine.captureLocal]). */
     private val captureToMesh: suspend (CapturedNotification) -> Int,
-    /** Quiet in-place update to the own mesh ([MirrorEngine.sendNotificationQuiet]) — media updates. */
+    /** Quiet in-place update to the own mesh ([MirrorEngine.sendNotificationViaDataSync]) — media updates. */
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int = { 0 },
     /** Post the capture locally on this phone ([RemoteNotificationPoster.render]); [silent] mutes the backlog. */
     private val renderLocal: (CapturedNotification, Boolean) -> Unit,

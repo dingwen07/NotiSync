@@ -42,7 +42,7 @@ class AmsMediaBridge(
     private val clearLocal: (ClientId, String) -> Unit,
     /** First post of a session — alerting NOTIFICATION path ([MirrorEngine.captureLocal]). */
     private val captureToMesh: suspend (CapturedNotification) -> Int,
-    /** Later updates — quiet DATA_SYNC path ([MirrorEngine.sendNotificationQuiet]). */
+    /** Later updates — quiet DATA_SYNC path ([MirrorEngine.sendNotificationViaDataSync]). */
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int,
     /** Broadcast the card's dismissal when playback ends ([MirrorEngine.dismissLocal]). */
     private val dismissMesh: suspend (ClientId, String) -> Unit,
@@ -169,7 +169,7 @@ class AmsMediaBridge(
                     mirroredToMesh = true
                     runCatching { captureToMesh(notif) }
                 } else {
-                    runCatching { sendQuietToMesh(notif) }
+                    runCatching { sendQuietToMesh(notif.copy(silentUpdate = true)) }
                 }
             }
         }

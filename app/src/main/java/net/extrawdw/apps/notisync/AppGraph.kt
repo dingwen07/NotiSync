@@ -853,7 +853,7 @@ class AppGraph(private val app: Application) {
             meshMirrorEnabled = { settings.iosMeshMirror.value },
             mediaMirrorEnabled = { settings.iosMediaMirror.value },
             captureToMesh = { notif -> mirror.captureLocal(notif) },
-            sendQuietToMesh = { notif -> mirror.sendNotificationQuiet(notif) },
+            sendQuietToMesh = { notif -> mirror.sendNotificationViaDataSync(notif) },
             renderLocal = { notif, silent ->
                 poster.render(notif, silent, if (silent) RenderPhase.REPLAY else RenderPhase.INITIAL)
             },
@@ -878,7 +878,7 @@ class AppGraph(private val app: Application) {
             onTrustPrompt = ::onTrustPrompt,
             onAsset = mirror::onAssetSync, // ASSET DataSync forwarded to the notification app
             onFilter = mirror::onFilterSync, // FILTER DataSync (a peer's suppression request) forwarded too
-            onNotificationSync = mirror::onQuietNotification, // NOTIFICATION DataSync (quiet ongoing update)
+            onNotificationSync = mirror::onNotificationSync,
             onRunSync = runs::onRunSync, // RUN DataSync persists/renders through the dedicated Run application
             onOpenPgpSignSync = { message, sync ->
                 openPgpSigning.onOpenPgpSignSync(message, sync)

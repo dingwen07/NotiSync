@@ -996,7 +996,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
                 val update = captured.withUpdatePostTime(sbn.key)
                 throttleOngoingUpdate(sbn.key, MEDIA_UPDATE_THROTTLE_MS, graph.scope) {
                     val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
-                    eng.sendNotificationQuiet(withGraphics)
+                    eng.sendNotificationViaDataSync(withGraphics.copy(silentUpdate = true))
                 }
                 return
             }
@@ -1026,7 +1026,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             val update = captured.withUpdatePostTime(sbn.key)
             throttleOngoingUpdate(sbn.key, intervalMs, graph.scope) {
                 val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
-                eng.sendNotificationQuiet(withGraphics)
+                eng.sendNotificationViaDataSync(withGraphics.copy(silentUpdate = true))
             }
             return
         }

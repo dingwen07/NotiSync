@@ -105,7 +105,7 @@ class NotificationForwardingTest {
         val mirror = engine(forwarding)
         val paths: List<suspend (CapturedNotification) -> Int> = listOf(
             { mirror.captureLocal(it) },
-            { mirror.sendNotificationQuiet(it) },
+            { mirror.sendNotificationViaDataSync(it) },
             { mirror.sendOngoingUpdatePrompt(it, allowIos = true) },
         )
         for (send in paths) {
@@ -144,7 +144,7 @@ class NotificationForwardingTest {
         receive(FilterSync(emptyList(), updatedAt = 3L))
         assertTrue(filters.filterFor(recipient)!!.rules.isEmpty())
         assertEquals(0, mirror.captureLocal(notification(iphone)))
-        assertEquals(0, mirror.sendNotificationQuiet(notification(iphone)))
+        assertEquals(0, mirror.sendNotificationViaDataSync(notification(iphone)))
         assertEquals(0, mirror.sendOngoingUpdatePrompt(notification(iphone), allowIos = true))
         forwarding.setEnabled(recipient, iphone, true)
         assertEquals(1, mirror.captureLocal(notification(iphone)))
@@ -160,7 +160,7 @@ class NotificationForwardingTest {
         assertTrue(mirror.tapRemote(recipient, "remote-notification"))
         assertEquals(listOf(MessageType.DISMISSAL, MessageType.ACTION), transport.envelopes.map { it.typ })
         transport.envelopes.forEach { assertEquals(listOf(recipient), it.recipientIds()) }
-        mirror.onQuietNotification(
+        mirror.onNotificationSync(
             InboundMessage(recipient, true, MessageType.DATA_SYNC, ByteArray(0)),
             DataSync(DataSyncKind.NOTIFICATION, notification = notification(local).copy(sourceClientId = recipient)),
         )
