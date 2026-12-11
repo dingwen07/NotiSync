@@ -21,6 +21,7 @@ import net.extrawdw.notisync.protocol.ActionKind
 import net.extrawdw.notisync.protocol.AssetRole
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.Capability
+import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.ConversationMessage
 import net.extrawdw.notisync.protocol.DataSync
@@ -35,6 +36,7 @@ import net.extrawdw.notisync.protocol.NotificationStyle
 import net.extrawdw.notisync.protocol.OriginPlatform
 import net.extrawdw.notisync.protocol.PrivateAssetRef
 import net.extrawdw.notisync.protocol.ProtocolCodec
+import net.extrawdw.notisync.protocol.crypto.EnvelopeCrypto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -178,6 +180,7 @@ class MirrorEngineTest {
         )
 
         assertEquals(1, renderer.renders)
+        assertEquals(0, renderer.silentRenders)
     }
 
     @Test
@@ -739,7 +742,7 @@ class MirrorEngineTest {
     }
 
     @Test
-    fun sendNotificationQuiet_excludesIosAndUsesDataSync() = runBlocking {
+    fun sendNotificationViaDataSync_preservesPresentationAndExcludesLegacyIos() = runBlocking {
         val me = newSigner();
         val myHpke = newHpke()
         val android = newSigner();
@@ -755,12 +758,16 @@ class MirrorEngineTest {
         val transport = CapturingTransport()
         val (_, mirror) = engine(me, myHpke.privateKeyset, trust, RecordingRenderer(), transport)
 
-        // A quiet update goes to Android own peers only (iOS isn't wired to consume it yet), over DATA_SYNC.
-        mirror.sendNotificationQuiet(sampleNotif(me.clientId))
-
-        val envelope = transport.envelopes.single()
-        assertEquals(setOf(android.clientId), envelope.recipientIds().toSet())
-        assertEquals(MessageType.DATA_SYNC, envelope.typ)
+        val post = sampleNotif(me.clientId).copy(onlyAlertOnce = true)
+        for (notif in listOf(post, post.copy(silentUpdate = true))) {
+            mirror.sendNotificationViaDataSync(notif)
+            val (envelope, urgency) = transport.sent.last()
+            assertEquals(setOf(android.clientId), envelope.recipientIds().toSet())
+            assertEquals(MessageType.DATA_SYNC, envelope.typ)
+            assertEquals(Urgency.NORMAL, urgency)
+            val body = EnvelopeCrypto.open(envelope, android.clientId, androidHpke.privateKeyset)
+            assertEquals(DataSync(DataSyncKind.NOTIFICATION, notification = notif), ProtocolCodec.decodeFromCbor<DataSync>(body))
+        }
     }
 
     @Test
@@ -783,7 +790,7 @@ class MirrorEngineTest {
     }
 
     @Test
-    fun sendNotificationQuiet_requiresUpdateCapabilityFromCapabilityRoutingPeers() = runBlocking {
+    fun sendNotificationViaDataSync_requiresUpdateCapabilityFromCapabilityRoutingPeers() = runBlocking {
         val me = newSigner(); val myHpke = newHpke()
         val legacy = newSigner(); val legacyHpke = newHpke()
         val update = newSigner(); val updateHpke = newHpke()
@@ -817,7 +824,7 @@ class MirrorEngineTest {
         val transport = CapturingTransport()
         val (_, mirror) = engine(me, myHpke.privateKeyset, trust, RecordingRenderer(), transport)
 
-        mirror.sendNotificationQuiet(sampleNotif(me.clientId))
+        mirror.sendNotificationViaDataSync(sampleNotif(me.clientId))
 
         assertEquals(
             setOf(legacy.clientId, update.clientId),
@@ -826,7 +833,7 @@ class MirrorEngineTest {
     }
 
     @Test
-    fun onQuietNotification_rendersSilentlyAndAppliesPostTimeLww() {
+    fun onNotificationSync_honorsSilentUpdateReplayAndPostTime() {
         val me = newSigner();
         val myHpke = newHpke()
         val peer = newSigner();
@@ -836,23 +843,56 @@ class MirrorEngineTest {
                 listOf(peerOf(peer, peerHpke.publicKeyset, ownDevice = true, platform = "android"))
         }
         val renderer = RecordingRenderer()
-        val (_, mirror) = engine(me, myHpke.privateKeyset, trust, renderer)
-
+        val activityLog = ActivityLog()
+        val (_, mirror) = engine(me, myHpke.privateKeyset, trust, renderer, activityLog = activityLog)
         val base = sampleNotif(peer.clientId)
-        fun deliver(postTime: Long) = mirror.onQuietNotification(
-            InboundMessage(peer.clientId, senderOwnDevice = true, MessageType.DATA_SYNC, ByteArray(0)),
-            DataSync(DataSyncKind.NOTIFICATION, notification = base.copy(postTime = postTime)),
+        fun deliver(notif: CapturedNotification, forceSilent: Boolean = false) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0), forceSilent = forceSilent),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
         )
 
-        deliver(5L) // first update: rendered, silently
+        deliver(base.copy(postTime = 5L))
         assertEquals(1, renderer.renders)
-        assertEquals(1, renderer.silentRenders)
+        assertEquals(0, renderer.silentRenders)
+        assertEquals(1, activityLog.events.value.size)
 
-        deliver(3L) // stale (older postTime for the same key): dropped by last-writer-wins
-        assertEquals(1, renderer.renders)
-
-        deliver(7L) // newer postTime: rendered again
+        deliver(base.copy(postTime = 7L, silentUpdate = true))
         assertEquals(2, renderer.renders)
+        assertEquals(1, renderer.silentRenders)
+        assertEquals(1, activityLog.events.value.size)
+
+        deliver(base.copy(postTime = 6L))
+        assertEquals(2, renderer.renders)
+
+        deliver(base.copy(postTime = 8L), forceSilent = true)
+        assertEquals(3, renderer.renders)
+        assertEquals(2, renderer.silentRenders)
+        assertEquals(2, activityLog.events.value.size)
+    }
+
+    @Test
+    fun firstRingingUpdateCanAlertUnlessReplayForcesSilence() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        val log = ActivityLog()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer, activityLog = log)
+        val call = sampleNotif(peer.clientId).copy(
+            callType = CallType.INCOMING, postTime = System.currentTimeMillis(), silentUpdate = true,
+        )
+        fun deliver(sourceKey: String, forceSilent: Boolean) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0), forceSilent = forceSilent),
+            DataSync(DataSyncKind.NOTIFICATION, notification = call.copy(sourceKey = sourceKey)),
+        )
+
+        deliver("live", forceSilent = false)
+        assertEquals(0, renderer.silentRenders)
+        deliver("live", forceSilent = false)
+        assertEquals(1, renderer.silentRenders)
+        deliver("replayed", forceSilent = true)
+        assertEquals(3, renderer.renders)
+        assertEquals(2, renderer.silentRenders)
+        assertEquals(1, log.events.value.size)
     }
 
     @Test
@@ -878,6 +918,8 @@ class MirrorEngineTest {
         assertEquals(setOf(android.clientId), envelope.recipientIds().toSet())
         assertEquals(MessageType.NOTIFICATION, envelope.typ)
         assertEquals(Urgency.HIGH, urgency)
+        val body = EnvelopeCrypto.open(envelope, android.clientId, androidHpke.privateKeyset)
+        assertEquals(media.copy(silentUpdate = true), ProtocolCodec.decodeFromCbor<CapturedNotification>(body))
     }
 
     @Test
@@ -1022,7 +1064,7 @@ class MirrorEngineTest {
     }
 
     @Test
-    fun onNotification_silentUpdate_rendersSilently_andSharesLwwWithQuietChannel() {
+    fun onNotification_silentUpdate_rendersSilently_andSharesLwwWithDataSync() {
         val me = newSigner(); val myHpke = newHpke()
         val peer = newSigner(); val peerHpke = newHpke()
         val trust = FakeTrustState().apply {
@@ -1045,8 +1087,7 @@ class MirrorEngineTest {
             )
         )
 
-        // A silentUpdate NOTIFICATION rides the alerting transport but must render SILENTLY in place (like the
-        // quiet DATA_SYNC path), not as a fresh alert.
+        // The prompt update still renders silently.
         deliverPrompt(5L)
         assertEquals(1, renderer.renders)
         assertEquals(1, renderer.silentRenders)
@@ -1058,9 +1099,8 @@ class MirrorEngineTest {
         deliverPrompt(7L)
         assertEquals(2, renderer.renders)
 
-        // Prompt NOTIFICATION and quiet DATA_SYNC share one high-water map, so a quiet update below the prompt
-        // high-water is dropped too (they can never invert).
-        mirror.onQuietNotification(
+        // An unflagged DATA_SYNC post behind the prompt update is stale too.
+        mirror.onNotificationSync(
             InboundMessage(peer.clientId, senderOwnDevice = true, MessageType.DATA_SYNC, ByteArray(0)),
             DataSync(DataSyncKind.NOTIFICATION, notification = base.copy(postTime = 6L)),
         )

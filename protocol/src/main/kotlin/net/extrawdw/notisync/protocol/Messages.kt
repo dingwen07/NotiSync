@@ -328,15 +328,8 @@ data class CapturedNotification(
      *  iOS advertises VolumeUp/Down remote commands. */
     @CborLabel(60) val mediaVolumeControl: Int? = null,
 
-    // --- Delivery hint (appended; false from an older producer) ---
-    /** True when this [MessageType.NOTIFICATION] is not a fresh post but an in-place UPDATE of an
-     *  already-shown ongoing mirror — a media notification's DRAMATIC playback change (track change /
-     *  play↔pause). It rides the alerting transport (NOTIFICATION at [Urgency.HIGH], FCM HIGH / APNs
-     *  immediate) so a peer's media-controls card flips at once instead of coasting on the NORMAL-priority
-     *  quiet channel, but the consumer must render it SILENTLY in place (no second alert) with the SAME
-     *  last-writer-wins-on-[postTime] ordering as a [DataSyncKind.NOTIFICATION] quiet update. Minor position
-     *  ticks still ride that quiet DATA_SYNC channel; this flag is only set for the discrete, meaningful
-     *  changes. False for any first post / plain capture, which alerts normally. */
+    /** Request a silent in-place refresh on either [MessageType.NOTIFICATION] or [DataSyncKind.NOTIFICATION].
+     *  The default uses the normal presentation rules for this notification. */
     @CborLabel(61) val silentUpdate: Boolean = false,
 
     // --- Promoted ongoing / Live Update presentation (appended; null from an older producer) ---
@@ -764,13 +757,9 @@ data class DataSync(
     /** A peer's request to suppress notifications bound for it — populated iff [kind] == [DataSyncKind.FILTER]. */
     @CborLabel(5) val filter: FilterSync? = null,
     /**
-     * A full notification delivered over the quiet (FCM NORMAL / APNs background) channel — populated iff
-     * [kind] == [DataSyncKind.NOTIFICATION]. Deliberately GENERIC: any notification may ride the low-urgency
-     * channel (the first user is throttled updates to an ongoing notification), so a burst never wakes the
-     * device the way an alert push would. The consumer renders it SILENTLY and applies last-writer-wins per
-     * ([CapturedNotification.sourceClientId], [CapturedNotification.sourceKey]) on [CapturedNotification.postTime]:
-     * the broker relays these store-and-forward with no content coalescing and may deliver a stale backlog
-     * after the recipient was offline, so an out-of-order older post must never clobber a newer one.
+     * A full notification carried by [DataSyncKind.NOTIFICATION] at normal transport urgency.
+     * [CapturedNotification.silentUpdate] requests a quiet refresh. Both notification transports share
+     * last-writer-wins ordering by [CapturedNotification.postTime] for each source client and key.
      */
     @CborLabel(6) val notification: CapturedNotification? = null,
     /** NotiSync Run state and control traffic — populated iff [kind] == [DataSyncKind.RUN]. */

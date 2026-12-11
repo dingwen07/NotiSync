@@ -46,7 +46,7 @@ open class FoundationEngine(
     /** Hands a DATA_SYNC `FILTER` sub-body to the notification app (a peer's request to suppress some of the
      *  captures this device sends it). Defaults to a no-op for tests / provider-only builds. */
     private val onFilter: (InboundMessage, DataSync) -> Unit = { _, _ -> },
-    /** Hands a DATA_SYNC `NOTIFICATION` sub-body — a quiet full notification (e.g. a throttled update to an
+    /** Hands a DATA_SYNC `NOTIFICATION` sub-body — a full notification (e.g. a throttled update to an
      *  ongoing notification) — to the notification app. Defaults to a no-op for tests / provider-only builds. */
     private val onNotificationSync: (InboundMessage, DataSync) -> Unit = { _, _ -> },
     /** Hands an authenticated own-mesh DATA_SYNC `RUN` sub-body to the platform Run feature. The foundation
@@ -231,7 +231,7 @@ open class FoundationEngine(
             // let it apply its own own-mesh gate + persistence.
             DataSyncKind.FILTER -> onFilter(msg, sync)
 
-            // A quiet full notification (e.g. a throttled ongoing-notification update) — notification-app
+            // A full notification (e.g. a throttled ongoing-notification update) — notification-app
             // business like ASSET/FILTER; forward and let it apply its own own-mesh gate + last-writer-wins.
             DataSyncKind.NOTIFICATION -> onNotificationSync(msg, sync)
 

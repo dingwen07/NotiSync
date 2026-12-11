@@ -42,11 +42,9 @@ enum class RenderPhase { INITIAL, ENRICH, REPLAY, ICON_UPGRADE }
 
 interface MirrorRenderer {
     /**
-     * Post (or update) the mirror for [notif]. [silent] suppresses this one post's sound/heads-up without
-     * touching the channel — set for a re-render that only refreshes graphics on an already-posted
-     * notification (an asset finished downloading), which must never re-alert. The first render of a post
-     * leaves it false and lets the source's own [CapturedNotification.onlyAlertOnce] decide. [phase] is
-     * instrumentation only — it tags the `mirror_render` trace and does not affect behaviour.
+     * Post or update the mirror for [notif]. [silent] suppresses sound and heads-up for this render
+     * (a silent update, replay, or graphics refresh). Otherwise the source flags and channel settings
+     * govern alerting. [phase] labels the render for instrumentation.
      */
     fun render(
         notif: CapturedNotification,
@@ -194,8 +192,7 @@ class MirrorEngine(
 
     /**
      * Highest postTime applied per ([ClientId], sourceKey) — the single last-writer-wins watermark shared by
-     * EVERY inbound render path: the alerting NOTIFICATION ([onNotification]), the prompt silentUpdate variant,
-     * and the quiet DATA_SYNC update ([onQuietNotification]). Those paths ride different transport priorities
+     * both [onNotification] and [onNotificationSync]. Those paths ride different transport priorities
      * (HIGH vs NORMAL) and can reorder in flight, and the broker also relays a stale store-and-forward backlog
      * without coalescing — an older post must never overwrite (or re-alert for) a newer state already shown.
      * The Android graph supplies [lifecycleStore], so production state survives restart. This bounded map is
@@ -324,14 +321,10 @@ class MirrorEngine(
         notif.originPlatform == OriginPlatform.IOS_ANCS && notif.style == NotificationStyle.MEDIA
 
     /**
-     * Seal [notif] to the own mesh over the QUIET channel — DATA_SYNC ([DataSyncKind.NOTIFICATION]) at
-     * [Urgency.NORMAL] (FCM NORMAL / APNs background) — so it updates peers without waking them like an alert
-     * push. GENERIC: any notification may ride this (the first user is throttled ongoing-notification updates,
-     * but the API is not ongoing-specific). Returns the recipient count. Legacy iOS peers are excluded; a routed
-     * peer must explicitly announce DISPLAY_NOTIFICATION_UPDATES. A peer that asked (over a FILTER) not to receive
-     * a matching notification is still dropped, exactly as in [captureLocal].
+     * Send [notif] via [DataSyncKind.NOTIFICATION] at [Urgency.NORMAL]. Callers mark in-place refreshes
+     * with [CapturedNotification.silentUpdate]. Applies the forwarding filters and returns the recipient count.
      */
-    suspend fun sendNotificationQuiet(notif: CapturedNotification): Int {
+    suspend fun sendNotificationViaDataSync(notif: CapturedNotification): Int {
         val excluded = excludedNotificationRecipients(notif)
         val payload = ProtocolCodec.encodeToCbor(DataSync(DataSyncKind.NOTIFICATION, notification = notif))
         val n = channel.send(
@@ -356,8 +349,7 @@ class MirrorEngine(
      * playback change (track change / play↔pause) — over the ALERTING transport ([MessageType.NOTIFICATION] at
      * [Urgency.HIGH], so FCM HIGH / APNs immediate) rather than the NORMAL-priority quiet channel, so a peer's
      * media-controls card flips at once instead of coasting. The payload is flagged [CapturedNotification.silentUpdate]
-     * so the consumer renders it silently in place with last-writer-wins, exactly like [sendNotificationQuiet]
-     * (see [onNotification] → [renderQuietUpdate]) — the HIGH priority buys latency, not a second alert.
+     * so the consumer renders the refresh in place without a second alert.
      *
      * iOS peers are dropped unless [allowIos] (the caller's relevant per-app iOS opt-in), even when capability
      * routing says the peer can consume the update. Without com.apple.developer.usernotifications.filtering an
@@ -528,31 +520,30 @@ class MirrorEngine(
     private fun onNotification(msg: InboundMessage) {
         if (!SendPolicy.mayAccept(msg.typ, null, msg.senderOwnDevice)) return
         val notif = ProtocolCodec.decodeFromCbor<CapturedNotification>(msg.body)
-        // A prompt in-place update of an already-shown ongoing mirror (a media track / play↔pause change) rides
-        // the alerting NOTIFICATION transport for latency but must be applied like a quiet DATA_SYNC update —
-        // silent, in place, last-writer-wins — never as a fresh alert or a second RECEIVED activity row.
-        if (notif.silentUpdate) {
-            renderQuietUpdate(notif, msg)
-            return
-        }
-        // Shared last-writer-wins watermark with the in-place update paths: the alerting post rides HIGH
-        // transport while quiet updates ride NORMAL, so it can arrive AFTER a newer state for the same key —
-        // rendering it would regress the mirror and re-alert (re-ring a call the source already answered).
-        // Only a STRICTLY older post drops (an equal-postTime re-send — an ANCS modification — still renders).
-        // The relay copy of a dropped envelope was still handled, so it is acked and not redelivered.
-        if (acceptPostTime(notif.sourceClientId, notif.sourceKey, notif.postTime) ==
-            PostTimeAccept.STALE
-        ) return
+        receiveNotification(notif, msg)
+    }
+
+    /** The foundation has already decoded the DATA_SYNC wrapper. */
+    fun onNotificationSync(msg: InboundMessage, sync: DataSync) {
+        if (!SendPolicy.mayAccept(msg.typ, DataSyncKind.NOTIFICATION, msg.senderOwnDevice)) return
+        val notif = sync.notification ?: return
+        receiveNotification(notif, msg)
+    }
+
+    private fun receiveNotification(notif: CapturedNotification, msg: InboundMessage) {
+        val accepted = acceptPostTime(notif.sourceClientId, notif.sourceKey, notif.postTime)
+        if (accepted == PostTimeAccept.STALE) return
         // Remember which relay message delivered this mirror, so a later local dismissal can ack it
         // (drop the still-queued copy) instead of letting it be redelivered and reappear.
         ackIndex?.recordMirror(notif.sourceClientId, notif.sourceKey, msg.messageId)
-        renderer.render(
-            notif,
-            silent = msg.forceSilent,
-            phase = if (msg.forceSilent) RenderPhase.REPLAY else RenderPhase.INITIAL,
-        ) // text + any already-cached graphics, posted immediately
+        // A fresh ringing update can beat the original post. Treat it as the initial call
+        // so it can ring and open the call screen, unless replay requires silence.
+        val presentAsPost = !notif.silentUpdate ||
+            (!msg.forceSilent && promoteQuietRenderToAlert(accepted == PostTimeAccept.FIRST, notif, now()))
+        val silent = msg.forceSilent || !presentAsPost
+        renderer.render(notif, silent, if (silent) RenderPhase.REPLAY else RenderPhase.INITIAL)
         rememberTitle(notif)
-        if (!notif.isGroupSummary) {
+        if (presentAsPost && !notif.isGroupSummary) {
             activityLog.add(
                 ActivityEvent.Kind.RECEIVED,
                 originTitle(notif),
@@ -567,8 +558,7 @@ class MirrorEngine(
     /**
      * Fetch any missing private graphics for [notif] off the hot path, then re-post (same tag/id, silent) with
      * them attached — the notification is never blocked on asset transfer. Anything still missing is remembered
-     * and repaired over an encrypted DATA_SYNC request to the sender. Shared by the alerting [onNotification]
-     * path and the quiet [onQuietNotification] update path.
+     * and repaired over an encrypted DATA_SYNC request to the sender.
      */
     private fun fetchGraphicsThenReRender(notif: CapturedNotification) {
         val refs = notif.privateRefs()
@@ -597,61 +587,6 @@ class MirrorEngine(
                 }
             }
         }
-    }
-
-    /**
-     * A peer's quiet notification over DATA_SYNC ([DataSyncKind.NOTIFICATION]) — e.g. a throttled update to an
-     * ongoing notification — forwarded from the foundation's sole DATA_SYNC handler. Rendered SILENTLY and in
-     * place (same tag/id as the initial NOTIFICATION mirror). Last-writer-wins on [CapturedNotification.postTime]
-     * per ([CapturedNotification.sourceClientId], [CapturedNotification.sourceKey]): the broker relays these
-     * store-and-forward without coalescing and may deliver a stale backlog after this device was offline, so an
-     * older post must never overwrite a newer one already shown. Own-mesh only (the same gate as NOTIFICATION).
-     */
-    fun onQuietNotification(msg: InboundMessage, sync: DataSync) {
-        if (!SendPolicy.mayAccept(msg.typ, DataSyncKind.NOTIFICATION, msg.senderOwnDevice)) return
-        val notif = sync.notification ?: return
-        renderQuietUpdate(notif, msg)
-    }
-
-    /**
-     * Apply a SILENT, in-place update to an already-shown mirror, last-writer-wins on [CapturedNotification.postTime]
-     * per ([CapturedNotification.sourceClientId], [CapturedNotification.sourceKey]) so a stale store-and-forward
-     * backlog never overwrites a newer post. Shared by the quiet DATA_SYNC path ([onQuietNotification]) and the
-     * prompt NOTIFICATION path ([onNotification] when [CapturedNotification.silentUpdate] is set) — both consult the
-     * SAME [lastAppliedPostTime] high-water map (as does the alerting path), so a prompt update and a quiet
-     * update for one key can never invert. The caller owns the own-mesh accept gate; this only renders.
-     *
-     * One promotion: an update can only refresh a mirror this process has already applied. When NOTHING has
-     * been applied for this key, the alerting post lost the transport race (or a restart dropped the watermark)
-     * — and a fresh RINGING call must not degrade into a silently pre-created row, which would never ring, and
-     * would demote the alerting post (when it lands) to an update, which the platform never launches a
-     * full-screen intent for. Such an update takes the full alerting render; the late alerting post then drops
-     * as stale above. Non-call states (media / progress) still apply silently — showing them is enough.
-     */
-    private fun renderQuietUpdate(notif: CapturedNotification, msg: InboundMessage) {
-        val accepted = acceptPostTime(notif.sourceClientId, notif.sourceKey, notif.postTime)
-        if (accepted == PostTimeAccept.STALE) return   // stale / out-of-order backlog — drop
-        // Remember which relay message delivered this update, so a later local dismissal can ack (drop) it.
-        ackIndex?.recordMirror(notif.sourceClientId, notif.sourceKey, msg.messageId)
-        if (!msg.forceSilent && promoteQuietRenderToAlert(accepted == PostTimeAccept.FIRST, notif, now())) {
-            renderer.render(notif) // full alerting render: ring + full-screen call surface
-            rememberTitle(notif)
-            if (!notif.isGroupSummary) {
-                activityLog.add(
-                    ActivityEvent.Kind.RECEIVED,
-                    originTitle(notif),
-                    activityText.fromDevice(peerNameResolver(msg.senderId)),
-                    now(),
-                    deliveryMode = msg.deliveryMode.ifKnown(),
-                )
-            }
-            fetchGraphicsThenReRender(notif)
-            return
-        }
-        // Silent + in place: an update to an already-shown notification must refresh without a second alert.
-        renderer.render(notif, silent = true, phase = RenderPhase.REPLAY)
-        rememberTitle(notif)
-        fetchGraphicsThenReRender(notif)
     }
 
     private fun onDismissal(msg: InboundMessage) {
@@ -842,7 +777,7 @@ internal const val STALE_CALL_RING_MS = 60_000L
 
 /** Whether a quiet/prompt in-place update must take the full ALERTING render instead: nothing was ever
  *  applied for its key here (the alerting post lost the race or never arrived), and it is a ringing call
- *  fresh enough to still alert. See [MirrorEngine.renderQuietUpdate]. */
+ *  fresh enough to still alert. See [MirrorEngine.receiveNotification]. */
 internal fun promoteQuietRenderToAlert(
     firstApplied: Boolean,
     notif: CapturedNotification,
