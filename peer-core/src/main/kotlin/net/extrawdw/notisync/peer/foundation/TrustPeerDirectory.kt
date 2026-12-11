@@ -132,6 +132,9 @@ class TrustPeerDirectory(private val trust: TrustState) : PeerDirectory {
         scope: Recipients.OwnMeshFiltered,
     ): Boolean {
         val normalizedPlatform = platform.normalizedPlatform()
+        if (scope.includedPlatforms.isNotEmpty() && normalizedPlatform !in scope.includedPlatforms.normalizedPlatforms()) {
+            return false
+        }
         if (normalizedPlatform in scope.excludedPlatforms.normalizedPlatforms()) return false
         if (capabilities.any(scope.forbiddenCapabilities::contains)) return false
         // Existing capabilities predate capability routing and are safe to enforce across the whole fleet.

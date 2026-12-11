@@ -15,6 +15,7 @@ class PeerSelectorSerializationTest {
                 excluded = setOf(ClientId("phone")),
                 excludedPlatforms = setOf("ios"),
                 legacyExcludedPlatforms = setOf("desktop"),
+                includedPlatforms = setOf("android"),
                 requiredCapabilities = setOf(Capability.DISPLAY, Capability.RECEIVE_RUNS),
                 forbiddenCapabilities = setOf(Capability.PUSH_FILTERING),
                 requireCapabilityRoutingV1 = true,

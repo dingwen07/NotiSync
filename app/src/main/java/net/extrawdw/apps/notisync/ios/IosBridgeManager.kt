@@ -29,6 +29,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import net.extrawdw.apps.notisync.appicon.BundleIdMap
 import net.extrawdw.apps.notisync.appicon.IconResolver
+import net.extrawdw.apps.notisync.domain.MirrorRenderer
+import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
+import net.extrawdw.apps.notisync.domain.RenderPhase
 import net.extrawdw.notisync.protocol.ActionEvent
 import net.extrawdw.notisync.protocol.ActionKind
 import net.extrawdw.notisync.protocol.AssetRole
@@ -74,10 +77,8 @@ class IosBridgeManager(
     private val captureToMesh: suspend (CapturedNotification) -> Int,
     /** Quiet in-place update to the own mesh ([MirrorEngine.sendNotificationViaDataSync]) — media updates. */
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int = { 0 },
-    /** Post the capture locally on this phone ([RemoteNotificationPoster.render]); [silent] mutes the backlog. */
-    private val renderLocal: (CapturedNotification, Boolean) -> Unit,
-    /** Clear a locally-posted mirror ([RemoteNotificationPoster.clear]). */
-    private val clearLocal: (ClientId, String) -> Unit,
+    private val quietHours: QuietHoursPolicy,
+    private val renderer: MirrorRenderer,
     /** Broadcast a dismissal to the mesh ([MirrorEngine.dismissLocal]). */
     private val dismissMesh: suspend (ClientId, String) -> Unit,
 ) {
@@ -142,8 +143,9 @@ class IosBridgeManager(
         iphoneId = { iphoneId() },
         iphoneName = { deviceRepo.deviceName.value },
         readAttribute = { entity, attr -> client?.readEntityAttribute(entity, attr) },
-        renderLocal = { notif, silent -> renderLocal(notif, silent) },
-        clearLocal = { cid, key -> clearLocal(cid, key) },
+        quietHours = quietHours,
+        renderLocal = { notif, update -> renderLocal(notif, if (update) RenderPhase.UPDATE else RenderPhase.INITIAL) },
+        clearLocal = { cid, key -> renderer.clear(cid, key) },
         captureToMesh = { notif -> captureToMesh(notif) },
         sendQuietToMesh = { notif -> sendQuietToMesh(notif) },
         dismissMesh = { cid, key -> dismissMesh(cid, key) },
@@ -917,7 +919,7 @@ class IosBridgeManager(
             // A connect-time backlog (PreExisting) shouldn't blast every mesh device with old alerts: show it
             // locally but quietly, and don't mirror it. Fresh notifications flow to both sinks normally.
             val toMesh = !packet.isPreExisting && meshMirrorEnabled()
-            var notif = AncsNotificationMapper.map(
+            val mapped = AncsNotificationMapper.map(
                 clientId,
                 record,
                 sourcePhone,
@@ -925,8 +927,9 @@ class IosBridgeManager(
                 androidPkg,
                 System.currentTimeMillis(),
             )
+            val captured = quietHours.atCapture(mapped)
             // Only ship the app icon as an asset when mirroring — a local render resolves the icon directly.
-            if (toMesh) notif = attachAppIcon(notif, androidPkg)
+            val notif = if (toMesh) attachAppIcon(captured, androidPkg) else captured
             if (client !== c) return@launch
             uidToKey[packet.notificationUid] = notif.sourceKey
             // Track a live call (ringing or active) so its dismissal can't decline / hang up the real call on the
@@ -951,9 +954,16 @@ class IosBridgeManager(
             if (localDisplayEnabled()) {
                 // Backlog (PreExisting) replays quietly: post it silently rather than lowering its importance —
                 // a lowered importance would pin the channel to Silent for good (see MirrorChannels.ensure).
-                renderLocal(notif, packet.isPreExisting)
+                renderLocal(notif, if (packet.isPreExisting) RenderPhase.REPLAY else RenderPhase.INITIAL)
             }
             if (toMesh) runCatching { captureToMesh(notif) }
+        }
+    }
+
+    private fun renderLocal(notif: CapturedNotification, phase: RenderPhase) {
+        // The poster applies the stamped quietDelivery flag itself.
+        quietHours.ifDisplayed(notif, renderer) { _ ->
+            renderer.render(notif, silent = phase != RenderPhase.INITIAL, phase = phase)
         }
     }
 
@@ -983,7 +993,7 @@ class IosBridgeManager(
         // Drop the content mapping first: the dismissMesh below routes back through [dismissOnIphone], and with
         // the notification already gone from the iPhone we don't want it to (re-)park a clear for a dead key.
         keyToContent.remove(key)
-        clearLocal(clientId, key)
+        renderer.clear(clientId, key)
         // If this removal is the iPhone confirming a clear WE performed (dismiss-through), the dismissal that
         // triggered it already reached the mesh — re-broadcasting would echo it back to the sender. Only a
         // removal the user made on the iPhone itself propagates outward.

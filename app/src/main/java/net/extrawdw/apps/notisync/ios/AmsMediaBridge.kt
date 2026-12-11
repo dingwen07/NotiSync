@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 
@@ -46,6 +47,7 @@ class AmsMediaBridge(
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int,
     /** Broadcast the card's dismissal when playback ends ([MirrorEngine.dismissLocal]). */
     private val dismissMesh: suspend (ClientId, String) -> Unit,
+    private val quietHours: QuietHoursPolicy,
     private val now: () -> Long = { System.currentTimeMillis() },
 ) {
     // ---- Entity state (mutated on BLE binder threads; guarded by synchronized(this)) ----
@@ -158,7 +160,8 @@ class AmsMediaBridge(
                 clearIfShownLocked()
                 return
             }
-            val notif = AmsNotificationMapper.map(clientId, snapshot, iphoneId(), iphoneName(), now())
+            val mapped = AmsNotificationMapper.map(clientId, snapshot, iphoneId(), iphoneName(), now())
+            val notif = quietHours.atCapture(mapped)
             lastEmitAt = now()
             val first = !shown
             shown = true

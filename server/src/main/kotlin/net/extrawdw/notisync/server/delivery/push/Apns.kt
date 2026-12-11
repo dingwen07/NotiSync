@@ -23,9 +23,9 @@ import java.security.PrivateKey
 import java.time.Duration
 
 /**
- * APNs token-authenticated HTTP/2 adapter. NOTIFICATION envelopes and all HIGH-urgency envelopes are
- * alert pushes carrying NotiSync's opaque inline envelope (`ct`) or relay pointer (`mid`) for the NSE to
- * decrypt and handle. Other envelopes are priority-5 background pushes handled by the app process.
+ * APNs token-authenticated HTTP/2 adapter. HIGH-urgency envelopes are priority-10 alert pushes carrying
+ * NotiSync's opaque inline envelope (`ct`) or relay pointer (`mid`) for the NSE to decrypt and handle.
+ * NORMAL urgency always uses priority-5 background pushes handled by the app process, including NOTIFICATION.
  *
  * A quiet-capable HIGH workflow must be addressed only to peers that advertise PUSH_FILTERING. Inherently
  * visible review workflows (such as SSH SIGN_REQUEST) instead bind their audience to their provider capability
@@ -60,16 +60,14 @@ class ApnsPushTransport internal constructor(
                 // Match the wake TTL to the relay TTL (as FcmPushTransport does) so a deferred wake can't
                 // outlive the relay item it points to (else a wake delivered later is a dead pointer).
                 val expiration = (System.currentTimeMillis() + ttlMillis) / 1000
-                // NOTIFICATION retains its alert contract. An explicit HIGH urgency additionally promotes
-                // any envelope to alert+mutable-content so the iOS Notification Service Extension wakes and
-                // decrypts the inline ciphertext (or fetches the relay pointer) on-device. The broker cannot
-                // see an encrypted DATA_SYNC kind, so the opaque fallback stays category-neutral; the NSE sets
-                // an actionable category only after it authenticates and decodes the request. The signed
-                // SendRequest binds the urgency override to the sender's request. (FCM/Android is unaffected.)
+                // Only HIGH urgency wakes the NSE with alert+mutable-content. Legacy bare NOTIFICATION
+                // envelopes already receive HIGH urgency in Application; explicit NORMAL requests stay
+                // background-only. Non-notification alerts remain category-neutral until the NSE decrypts
+                // and authenticates their contents.
                 val alertClass = when {
+                    urgency == Urgency.NORMAL -> null
                     data["mtyp"] == MessageType.NOTIFICATION.name -> ApnsAlertClass.NOTIFICATION
-                    urgency == Urgency.HIGH -> ApnsAlertClass.HIGH_URGENCY
-                    else -> null
+                    else -> ApnsAlertClass.HIGH_URGENCY
                 }
                 val isAlert = alertClass != null
                 val request = HttpRequest.newBuilder()

@@ -56,6 +56,7 @@ import net.extrawdw.apps.notisync.domain.MirrorEngine
 import net.extrawdw.apps.notisync.domain.MirrorRenderer
 import net.extrawdw.apps.notisync.domain.RenderPhase
 import net.extrawdw.apps.notisync.domain.isFreshCall
+import net.extrawdw.apps.notisync.domain.isCallCapture
 import net.extrawdw.apps.notisync.domain.isRingingCall
 import net.extrawdw.apps.notisync.screen.AndroidScreenMirrorActivity
 import net.extrawdw.notisync.protocol.CapturedNotification
@@ -170,9 +171,6 @@ object MirrorChannels {
     private fun originId(notif: CapturedNotification): String =
         notif.originDeviceId?.takeIf { it.isNotBlank() }.orEmpty()
 
-    private fun isCallCapture(notif: CapturedNotification): Boolean =
-        notif.category == MirrorCategory.CALL || notif.style == NotificationStyle.CALL || notif.callType != null
-
     /**
      * Whether the mirror channel is created with NO sound. Two reasons: (1) the source channel itself has no
      * sound ([CapturedNotification.channelSilent] — a dialer's HIGH-importance-but-silent incoming-call
@@ -181,7 +179,7 @@ object MirrorChannels {
      * [CallRinger] on the receiver — so the channel must never also sound and double the ring.
      */
     private fun mirrorChannelSilent(notif: CapturedNotification): Boolean =
-        notif.channelSilent == true || isCallCapture(notif)
+        notif.channelSilent == true || notif.isCallCapture()
 
     private fun isIosOrigin(notif: CapturedNotification) =
         notif.originPlatform == OriginPlatform.IOS_ANCS
@@ -355,7 +353,7 @@ object MirrorChannels {
         // only ever be LOWERED (see ensure()), and both heads-up and the full-screen call surface require a
         // HIGH channel — a call channel first seen through a quieter capture (an ongoing-call state, a source
         // whose ranking read failed) would otherwise strand every future incoming call below heads-up/FSI.
-        isCallCapture(notif) -> NotificationManager.IMPORTANCE_HIGH
+        notif.isCallCapture() -> NotificationManager.IMPORTANCE_HIGH
         else -> mapImportance(notif.channelImportance ?: notif.importance)
     }
 
@@ -385,6 +383,7 @@ object MirrorChannels {
 }
 
 private object MirrorNotificationExtras {
+    const val CALL_SCREEN = "net.extrawdw.apps.notisync.mirror.CALL_SCREEN"
     const val BASE_CHANNEL = "net.extrawdw.apps.notisync.mirror.BASE_CHANNEL"
     const val SOURCE_CLIENT = "net.extrawdw.apps.notisync.mirror.SOURCE_CLIENT"
     const val SOURCE_KEY = "net.extrawdw.apps.notisync.mirror.SOURCE_KEY"
@@ -448,12 +447,40 @@ class RemoteNotificationPoster(
             // (time-until-enriched), so it MUST be segmented by phase; cross-device clock skew makes it a
             // distribution signal, not an exact per-event value.
             span.metric("latency_ms", (System.currentTimeMillis() - notif.postTime).coerceAtLeast(0))
-            renderGranted(notif, silent, span)
+            // Call rows are check-then-post: a refresh reads the active row before reposting it. Serialize every
+            // call render with [clear] so a delayed refresh cannot overwrite a newer post or answer.
+            if (notif.isCallCapture()) synchronized(this@RemoteNotificationPoster) { renderCall(notif, silent, phase, span) }
+            else renderGranted(notif, silent || notif.quietDelivery, span)
         }
     }
 
+    private fun renderCall(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, span: PerfSpan) {
+        if (notif.isRingingCall() && phase in RINGING_REFRESH_PHASES) {
+            refreshRingingCall(notif, phase, span)
+        } else {
+            renderGranted(notif, silent || notif.quietDelivery, span)
+        }
+    }
+
+    /** Artwork belongs to one posted version. A source update can also be the first visible row. */
+    private fun refreshRingingCall(notif: CapturedNotification, phase: RenderPhase, span: PerfSpan) {
+        val tag = tagOf(notif.sourceClientId, notif.sourceKey)
+        val ringing = activeNotification(tag, tag.hashCode())?.notification?.takeIf { it.isRingingMirror() }
+        if (phase != RenderPhase.UPDATE && ringing?.`when` != notif.postTime) return
+        val keepCallScreen = ringing?.extras?.getBoolean(MirrorNotificationExtras.CALL_SCREEN) == true
+        renderGranted(notif, silent = true, span = span, keepCallScreen = keepCallScreen)
+    }
+
+    // Only ringing mirrors receive this timeout. It also identifies rows posted before a process restart.
+    private fun Notification.isRingingMirror(): Boolean = timeoutAfter == CALL_RING_TIMEOUT_MS
+
     /** The render body, after the POST_NOTIFICATIONS guard. Traced as `mirror_render` by [render]. */
-    private fun renderGranted(notif: CapturedNotification, silent: Boolean, span: PerfSpan) {
+    private fun renderGranted(
+        notif: CapturedNotification,
+        silent: Boolean,
+        span: PerfSpan,
+        keepCallScreen: Boolean = false,
+    ) {
         // Prefer the originating device's name (e.g. the bridged iPhone) over this sender's own name, so an
         // iOS mirror reads "WhatsApp (Dingwen's iPhone)", not the Android bridge phone's name.
         val sourceDeviceName = deviceNameOf(notif.sourceClientId)
@@ -501,7 +528,7 @@ class RemoteNotificationPoster(
         // A stale ringing call (postTime older than STALE_CALL_RING_MS) still posts, but must not ring or pop
         // the lock-screen call surface minutes after the phone actually rang (late relay / replay / backlog).
         val freshCall = notif.isFreshCall(System.currentTimeMillis())
-        val fsiEligible = ringingCall && freshCall
+        val fsiEligible = ringingCall && freshCall && !notif.quietDelivery && (!silent || keepCallScreen)
         // A call that changed to ongoing/missed (or otherwise stopped ringing) closes any lock-screen surface
         // immediately; identity matching prevents a late update for one call from closing a newer call screen.
         if (!ringingCall && (notif.style == NotificationStyle.CALL || notif.category == MirrorCategory.CALL)) {
@@ -596,7 +623,9 @@ class RemoteNotificationPoster(
         // Quiet this one post (ANCS backlog replay, or an asset-arrival re-render) without lowering the channel
         // — the channel stays HIGH so the next live notification still heads-up. MessagingStyle below may also
         // silence its own self-reply case.
-        if (silent) builder.setSilent(true)
+        // Keep the already-ringing heads-up eligible. Only-alert-once prevents a second alert on this update.
+        if (silent && fsiEligible) builder.setOnlyAlertOnce(true)
+        else if (silent) builder.setSilent(true)
         else if (notif.groupAlertBehavior == GroupAlertBehavior.SUMMARY && notif.groupKey != null) {
             builder.setSilent(true)
         }
@@ -614,7 +643,10 @@ class RemoteNotificationPoster(
             // after the call rang (it still posts; the CALL branch below anchors its CallStyle instead).
             // The platform launches it only in full-screen-eligible device states; while the phone is in use,
             // the same intent request yields the persistent heads-up call card instead.
-            incomingCallIntent?.let { builder.setFullScreenIntent(it, true) }
+            incomingCallIntent?.let {
+                builder.setFullScreenIntent(it, true)
+                builder.extras.putBoolean(MirrorNotificationExtras.CALL_SCREEN, true)
+            }
             // The launch is a special app access the user/store can revoke; without it the system strips the
             // intent at post and the call screen never appears. Surfaced in Settings; logged here for repros.
             if (fsiEligible && !canUseFullScreenIntent()) {
@@ -1153,8 +1185,9 @@ class RemoteNotificationPoster(
         if (!iconUpgradesInFlight.add(bundleId)) return  // a fetch for this app is already running
         scope.launch {
             try {
-                // colorIcon now hits the App Store cache
-                if (provider.ensureCached(bundleId)) render(notif, phase = RenderPhase.ICON_UPGRADE)
+                if (provider.ensureCached(bundleId)) {
+                    render(notif, silent = true, phase = RenderPhase.ICON_UPGRADE)
+                }
             } finally {
                 iconUpgradesInFlight.remove(bundleId)
             }
@@ -1205,16 +1238,16 @@ class RemoteNotificationPoster(
         return out
     }
 
-    override fun clear(sourceClientId: ClientId, sourceKey: String) {
+    @Synchronized
+    override fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean) {
         val tag = tagOf(sourceClientId, sourceKey)
-        // Diagnostic: the single point where a mirror is programmatically cancelled. Correlate with the ANCS
-        // logs — a "clear" with a preceding "ANCS removed" is an iPhone-side removal; a "clear" WITHOUT one is a
-        // dismissal path (a local swipe or a mesh peer relaying a dismissal reached here).
-        Log.i("MirrorNotifications", "clear key=$sourceKey")
-        callRinger?.stop(tag)   // the call's source removal/dismissal synced here → stop any ring for it
+        // The ringer or call screen can outlive the notification row.
+        callRinger?.stop(tag)
         IncomingCallActivity.requestFinish(context, sourceClientId.value, sourceKey)
-        mediaSessions?.release(tag)   // media playback stopped/gone → drop its media-controls card
         val active = activeNotification(tag, tag.hashCode())
+        if (ringingOnly && active?.notification?.isRingingMirror() != true) return
+        Log.i("MirrorNotifications", "clear key=$sourceKey ringingOnly=$ringingOnly")
+        mediaSessions?.release(tag)   // media playback stopped/gone → drop its media-controls card
         val groupKey = active?.notification?.group
         val fallbackChannel = active?.notification?.channelId
         val fallbackTitle =
@@ -1467,6 +1500,7 @@ class RemoteNotificationPoster(
     }
 
     companion object {
+        private val RINGING_REFRESH_PHASES = setOf(RenderPhase.UPDATE, RenderPhase.ENRICH, RenderPhase.ICON_UPGRADE)
         private const val ORPHAN_SOURCE_SUMMARY_CLEANUP_MS = 5_000L
 
         /** Auto-clear window for a ringing incoming-call mirror — a backstop against a stuck phantom call if the

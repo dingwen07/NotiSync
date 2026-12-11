@@ -1144,4 +1144,24 @@
     <string name="hotspot_show_qr">显示 Wi-Fi 二维码</string>
     <string name="hotspot_qr_hint">扫描此二维码以加入网络。</string>
     <string name="hotspot_qr_close">关闭</string>
+    <string name="quiet_hours_title">免打扰时段</string>
+    <string name="quiet_hours_follow_global">跟随全局</string>
+    <string name="quiet_hours_off">关闭</string>
+    <string name="quiet_hours_custom">自定义</string>
+    <string name="quiet_hours_notifications">免打扰时段通知</string>
+    <string name="quiet_hours_deliver_silently">静默送达</string>
+    <string name="quiet_hours_dont_show">不显示</string>
+    <string name="quiet_hours_empty">尚未设置免打扰时段。</string>
+    <string name="quiet_hours_add">添加时段</string>
+    <string name="quiet_hours_window">时段</string>
+    <string name="quiet_hours_start">开始</string>
+    <string name="quiet_hours_end">结束</string>
+    <string name="quiet_hours_invalid_range">请选择不同的结束时间。</string>
+    <string name="quiet_hours_start_days">选择时段开始的星期几。若结束时间早于开始时间，时段将持续到次日。</string>
+    <string name="quiet_hours_overnight_range">%1$s 至次日 %2$s</string>
+    <string name="quiet_hours_select_day">请至少选择一天。</string>
+    <string name="quiet_hours_delete">删除时段</string>
+    <string name="quiet_hours_every_day">每天</string>
+    <string name="quiet_hours_window_separator">；</string>
+    <string name="quiet_hours_day_separator">、</string>
 </resources>

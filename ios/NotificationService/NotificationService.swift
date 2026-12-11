@@ -281,7 +281,7 @@ final class NotificationService: UNNotificationServiceExtension {
                     let senderImage = senderImage(for: n, message: last)
                     prepared = MirrorPresentation.messageContent(for: n, message: last, messageId: messageId,
                                                                  attachments: attachments, senderImage: senderImage.data,
-                                                                 alerting: !n.silentUpdate && MirrorPresentation.messageShouldAlert(last),
+                                                                 alerting: !n.silentUpdate && !n.quietDelivery && MirrorPresentation.messageShouldAlert(last),
                                                                  categoryIdentifier: categoryIdentifier)
                     fetch = senderImage.data == nil ? senderImage.fetch : nil
                     // Record the per-message map id of the message we just displayed so the app's multi-post
@@ -313,7 +313,7 @@ final class NotificationService: UNNotificationServiceExtension {
                 }
                 setBestAttempt(filterAlert
                     ? MirrorPresentation.passiveContent(prepared, removeActions: true)
-                    : (n.silentUpdate ? MirrorPresentation.passiveContent(prepared) : prepared))
+                    : (n.silentUpdate || n.quietDelivery ? MirrorPresentation.passiveContent(prepared) : prepared))
 
                 // Piggyback dismissal drain: the broker's `pnc` hint on this alert push says DISMISSAL
                 // envelopes are queued for us — pull + apply them while the NSE is awake. Runs after
@@ -363,7 +363,7 @@ final class NotificationService: UNNotificationServiceExtension {
                         let attachments = await fetchAttachments(for: last, engine: engine)
                         content = MirrorPresentation.messageContent(for: n, message: last, messageId: messageId,
                                                                     attachments: attachments, senderImage: data,
-                                                                    alerting: !n.silentUpdate && MirrorPresentation.messageShouldAlert(last),
+                                                                    alerting: !n.silentUpdate && !n.quietDelivery && MirrorPresentation.messageShouldAlert(last),
                                                                     categoryIdentifier: categoryIdentifier)
                     } else {
                         let attachments = await fetchAttachments(for: n, engine: engine)
@@ -382,11 +382,11 @@ final class NotificationService: UNNotificationServiceExtension {
                 // Removals issued by the drain are asynchronous — round-trip the center before exiting so
                 // they land even if the process is suspended right after contentHandler.
                 if perfDrain?.removedAny == true { await MirrorRemoval.settle() }
-                reportPerf(filterAlert ? "filtered" : (suppressed ? "tombstoned" : (n.silentUpdate ? "silent_update" : "delivered")),
+                reportPerf(filterAlert ? "filtered" : (suppressed ? "tombstoned" : (n.quietDelivery ? "quiet_delivery" : (n.silentUpdate ? "silent_update" : "delivered"))),
                            postTime: n.postTime)
                 finish(filterAlert
                     ? MirrorPresentation.passiveContent(content, removeActions: true)
-                    : (n.silentUpdate ? MirrorPresentation.passiveContent(content) : content))
+                    : (n.silentUpdate || n.quietDelivery ? MirrorPresentation.passiveContent(content) : content))
             } catch {
                 releaseClaim(dedupId)
                 reportPerf("error")

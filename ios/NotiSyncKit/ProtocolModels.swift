@@ -283,6 +283,8 @@ nonisolated struct CapturedNotification: Sendable {
     /// Prompt transport update hint. iOS only demotes these to passive best effort; it does not advertise
     /// PUSH_FILTERING or DISPLAY_NOTIFICATION_UPDATES until true pre-display filtering/update support exists.
     var silentUpdate: Bool = false
+    /// Record in Inbox/Activity without posting to Notification Center.
+    var quietDelivery: Bool = false
 
     /// The importance that drives alerting: the source channel's importance if present, else the
     /// per-notification importance (mirrors Android `importanceOf`).

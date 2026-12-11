@@ -1144,4 +1144,24 @@
     <string name="hotspot_show_qr">顯示 Wi-Fi QR 圖碼</string>
     <string name="hotspot_qr_hint">掃描此圖碼以加入網路。</string>
     <string name="hotspot_qr_close">關閉</string>
+    <string name="quiet_hours_title">勿擾時段</string>
+    <string name="quiet_hours_follow_global">依照全域設定</string>
+    <string name="quiet_hours_off">關閉</string>
+    <string name="quiet_hours_custom">自訂</string>
+    <string name="quiet_hours_notifications">勿擾時段通知</string>
+    <string name="quiet_hours_deliver_silently">靜音傳送</string>
+    <string name="quiet_hours_dont_show">不顯示</string>
+    <string name="quiet_hours_empty">尚未設定勿擾時段。</string>
+    <string name="quiet_hours_add">新增時段</string>
+    <string name="quiet_hours_window">時段</string>
+    <string name="quiet_hours_start">開始</string>
+    <string name="quiet_hours_end">結束</string>
+    <string name="quiet_hours_invalid_range">請選擇不同的結束時間。</string>
+    <string name="quiet_hours_start_days">選擇時段開始的星期幾。若結束時間早於開始時間，時段會持續到隔天。</string>
+    <string name="quiet_hours_overnight_range">%1$s 至隔天 %2$s</string>
+    <string name="quiet_hours_select_day">請至少選擇一天。</string>
+    <string name="quiet_hours_delete">刪除時段</string>
+    <string name="quiet_hours_every_day">每天</string>
+    <string name="quiet_hours_window_separator">；</string>
+    <string name="quiet_hours_day_separator">、</string>
 </resources>

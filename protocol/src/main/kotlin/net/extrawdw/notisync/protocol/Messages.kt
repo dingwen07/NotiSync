@@ -335,6 +335,9 @@ data class CapturedNotification(
     // --- Promoted ongoing / Live Update presentation (appended; null from an older producer) ---
     /** Android 16 Live Update metadata. Other platforms deliberately ignore this optional hint. */
     @CborLabel(62) val liveUpdate: NotificationLiveUpdate? = null,
+    /** The source requests quiet presentation. A receiver may render silently, suppress, or retain the
+     *  notification only in its Inbox. Independent of transport urgency and the in-place update hint. */
+    @CborLabel(63) val quietDelivery: Boolean = false,
 )
 
 /** Idempotent dismissal: removing the mirrored notification keyed by ([sourceClientId], [sourceKey]). */

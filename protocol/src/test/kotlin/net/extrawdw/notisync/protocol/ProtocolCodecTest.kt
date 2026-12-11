@@ -422,6 +422,35 @@ class ProtocolCodecTest {
     }
 
     @Test
+    fun capturedNotification_quietDeliveryRoundTrips() {
+        val notification = CapturedNotification(
+            sourceClientId = ClientId("phone"), sourceKey = "k", packageName = "p",
+            appLabel = "App", postTime = 1L, quietDelivery = true,
+        )
+
+        val decoded = ProtocolCodec.decodeFromCbor<CapturedNotification>(ProtocolCodec.encodeToCbor(notification))
+
+        assertEquals(notification, decoded)
+        assertTrue(decoded.quietDelivery)
+        assertFalse(decoded.silentUpdate)
+    }
+
+    @Test
+    fun capturedNotification_quietDeliveryDefaultsFalseWhenAbsent() {
+        // Five required fields only: labels 0, 1, 2, 3 and 16. Label 63 is absent.
+        val legacyWire = "a5006570686f6e6501616b02617003634170701001"
+            .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val decoded = ProtocolCodec.decodeFromCbor<CapturedNotification>(legacyWire)
+
+        assertFalse(decoded.quietDelivery)
+        assertArrayEquals(legacyWire, ProtocolCodec.encodeToCbor(decoded))
+        // Enabling quiet delivery adds exactly label 63 and CBOR true to the six-entry map.
+        val quietWire = byteArrayOf(0xa6.toByte()) + legacyWire.drop(1).toByteArray() +
+            byteArrayOf(0x18, 0x3f, 0xf5.toByte())
+        assertArrayEquals(quietWire, ProtocolCodec.encodeToCbor(decoded.copy(quietDelivery = true)))
+    }
+
+    @Test
     fun actionEvent_performAndTapRoundTrip() {
         val perform = ActionEvent(
             sourceClientId = ClientId("phone"),

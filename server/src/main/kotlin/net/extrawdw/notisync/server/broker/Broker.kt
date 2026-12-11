@@ -218,11 +218,12 @@ class Broker(
         // Pending-dismissal hint for the iOS NSE's piggyback drain. A dismissal must never ride its
         // own alert push — an NSE miss (BFU after reboot, memory kill, timeout) falls back to
         // displaying the payload, and a dismissal has no legitimate visible form — so it stays a quiet
-        // envelope, and the NOTIFICATION alert advertises how many DISMISSALs are queued; the NSE
+        // envelope, and the HIGH NOTIFICATION alert advertises how many DISMISSALs are queued; the NSE
         // pulls exactly those (DATA_SYNC isn't worth NSE budget and stays for the app's drain paths).
         val pendingDismissals =
-            if (envelope.typ == MessageType.NOTIFICATION) relay.countPending(recipient, MessageType.DISMISSAL.name)
-            else 0L
+            if (envelope.typ == MessageType.NOTIFICATION && urgency == Urgency.HIGH) {
+                relay.countPending(recipient, MessageType.DISMISSAL.name)
+            } else 0L
 
         suspend fun deliverLive(): Boolean {
             if (!hub.isOnline(recipient)) return false

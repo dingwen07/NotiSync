@@ -56,6 +56,9 @@ class SettingsRepository internal constructor(
     private val autoOpenOpenPgpRequestKey = booleanPreferencesKey("auto_open_openpgp_request")
     private val autoOpenSshRequestKey = booleanPreferencesKey("auto_open_ssh_request")
     private val shareIphoneAppChannelsKey = booleanPreferencesKey("share_iphone_app_channels")
+    private val globalQuietHoursKey = stringPreferencesKey("global_quiet_hours")
+    private val ancsQuietHoursKey = stringPreferencesKey("ancs_quiet_hours")
+    private val quietDeliveryBehaviorKey = stringPreferencesKey("quiet_delivery_behavior")
     private val lockScreenPublicIdentityKey = booleanPreferencesKey("lock_screen_public_identity")
     private val unverifiedDeviceCleanupV1CompletedKey =
         booleanPreferencesKey("unverified_device_cleanup_v1_completed")
@@ -163,6 +166,43 @@ class SettingsRepository internal constructor(
 
     suspend fun setShareIphoneAppChannels(on: Boolean) =
         store.edit { it[shareIphoneAppChannelsKey] = on }
+
+    private fun readGlobalQuietHours(preferences: Preferences): List<QuietHoursWindow> =
+        preferences[globalQuietHoursKey]?.let { value ->
+            runCatching { ProtocolCodec.decodeFromJson<List<QuietHoursWindow>>(value) }.getOrNull()
+        }.orEmpty().filter { it.isValid() }
+
+    private fun readAncsQuietHours(preferences: Preferences): QuietHoursOverride =
+        preferences[ancsQuietHoursKey]?.let { value ->
+            runCatching { ProtocolCodec.decodeFromJson<QuietHoursOverride>(value) }.getOrNull()
+        }?.let { it.copy(windows = it.windows.filter { window -> window.isValid() }) }
+            ?: QuietHoursOverride()
+
+    private fun readQuietDeliveryBehavior(preferences: Preferences): QuietDeliveryBehavior =
+        preferences[quietDeliveryBehaviorKey]?.let { value ->
+            runCatching { ProtocolCodec.decodeFromJson<QuietDeliveryBehavior>(value) }.getOrNull()
+        } ?: QuietDeliveryBehavior.SILENT
+
+    val globalQuietHours: StateFlow<List<QuietHoursWindow>> = store.data.map(::readGlobalQuietHours)
+        .stateInEager(scope, readGlobalQuietHours(initialPreferences))
+
+    suspend fun setGlobalQuietHours(windows: List<QuietHoursWindow>) = store.edit {
+        it[globalQuietHoursKey] = ProtocolCodec.encodeToJson(windows)
+    }
+
+    val ancsQuietHours: StateFlow<QuietHoursOverride> = store.data.map(::readAncsQuietHours)
+        .stateInEager(scope, readAncsQuietHours(initialPreferences))
+
+    suspend fun setAncsQuietHours(override: QuietHoursOverride) = store.edit {
+        it[ancsQuietHoursKey] = ProtocolCodec.encodeToJson(override)
+    }
+
+    val quietDeliveryBehavior: StateFlow<QuietDeliveryBehavior> = store.data.map(::readQuietDeliveryBehavior)
+        .stateInEager(scope, readQuietDeliveryBehavior(initialPreferences))
+
+    suspend fun setQuietDeliveryBehavior(behavior: QuietDeliveryBehavior) = store.edit {
+        it[quietDeliveryBehaviorKey] = ProtocolCodec.encodeToJson(behavior)
+    }
 
     /** Show source app identity (app name + icon) in the lock-screen public version of mirrored
      *  notifications while keeping mirrored content private. Default on; users can disable it in Settings. */
@@ -397,7 +437,13 @@ class AppConfigRepository internal constructor(
     private fun loadConfigs(): Map<String, PerAppConfig> = runBlocking {
         operationalState.androidApps().mapNotNull { row ->
             row.configJson?.let { json ->
-                runCatching { row.packageName to ProtocolCodec.decodeFromJson<PerAppConfig>(json) }.getOrNull()
+                runCatching { ProtocolCodec.decodeFromJson<PerAppConfig>(json) }.getOrNull()?.let { config ->
+                    row.packageName to config.copy(
+                        quietHours = config.quietHours.copy(
+                            windows = config.quietHours.windows.filter { it.isValid() },
+                        ),
+                    )
+                }
             }
         }.toMap()
     }
@@ -435,6 +481,9 @@ class AppConfigRepository internal constructor(
     /** Receiver-side: whether this app's mirrored incoming calls ring + vibrate on this device. */
     fun setRingForCalls(packageName: String, enabled: Boolean) =
         mutate(packageName) { it.copy(ringForCalls = enabled) }
+
+    fun setQuietHours(packageName: String, override: QuietHoursOverride) =
+        mutate(packageName) { it.copy(quietHours = override) }
 
     fun setChannelEnabled(packageName: String, channelId: String, enabled: Boolean) =
         mutate(packageName) {

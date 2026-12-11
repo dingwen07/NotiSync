@@ -84,7 +84,7 @@ import net.extrawdw.notisync.peer.channel.PreparedInbound
 import net.extrawdw.notisync.peer.channel.SecureChannel
 import net.extrawdw.apps.notisync.data.MessageStore
 import net.extrawdw.apps.notisync.domain.MirrorEngine
-import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.OriginalActionPerformer
 import net.extrawdw.apps.notisync.domain.OriginalCanceler
 import net.extrawdw.apps.notisync.domain.isFreshCall
@@ -265,6 +265,8 @@ class AppGraph(private val app: Application) {
 
     lateinit var settings: SettingsRepository
         private set
+    internal lateinit var quietHours: QuietHoursPolicy
+        private set
     lateinit var trust: TrustStore
         private set
     /** Notification-suppression filters peers asked this device to apply (DATA_SYNC FILTER), keyed by requester. */
@@ -427,7 +429,9 @@ class AppGraph(private val app: Application) {
         // TrustStore opens + verifies the signed roster (SQLite-backed) — the other notable cold-start cost.
         initSpan.metric("truststore_open_ms", (System.nanoTime() - trustStartNanos) / 1_000_000)
         appSelection = AppSelectionRepository(scope, operationalApplicationState)
-        appConfig = AppConfigRepository(scope, operationalApplicationState)
+        val apps = AppConfigRepository(scope, operationalApplicationState)
+        appConfig = apps
+        quietHours = QuietHoursPolicy(settings, apps)
         notificationFilters = NotificationFilterStore(scope, operationalApplicationState)
         notificationForwarding = NotificationForwardingStore(ds)
         screenMirrorAuthorizations = ScreenMirrorAuthorizationStore(operationalApplicationState)
@@ -820,6 +824,7 @@ class AppGraph(private val app: Application) {
             lifecycleStore = messageStore,
             notificationFilters = notificationFilters, // honor peers' suppression requests when forwarding
             notificationForwarding = notificationForwarding,
+            quietHours = quietHours,
         )
         mirrorEngine = mirror
         // iOS notification bridge (ANCS over BLE): a discovered-app registry (per-bundle-id opt-in) and the
@@ -854,10 +859,8 @@ class AppGraph(private val app: Application) {
             mediaMirrorEnabled = { settings.iosMediaMirror.value },
             captureToMesh = { notif -> mirror.captureLocal(notif) },
             sendQuietToMesh = { notif -> mirror.sendNotificationViaDataSync(notif) },
-            renderLocal = { notif, silent ->
-                poster.render(notif, silent, if (silent) RenderPhase.REPLAY else RenderPhase.INITIAL)
-            },
-            clearLocal = { cid, key -> poster.clear(cid, key) },
+            quietHours = quietHours,
+            renderer = poster,
             dismissMesh = { cid, key -> mirror.dismissLocal(cid, key) },
         )
         // Turning the iPhone-media switch OFF tears the now-playing card down live (local + mesh), like the
@@ -1719,7 +1722,8 @@ class AppGraph(private val app: Application) {
             channelId = "notisync_test",
             channelName = "NotiSync Test"
         )
-        val withAppIcon = graphicsPipeline?.attachAppIcon(notif) ?: notif
+        val capture = quietHours.atCapture(notif)
+        val withAppIcon = graphicsPipeline?.attachAppIcon(capture) ?: capture
         mirror.captureLocal(withAppIcon)
     }
 

@@ -18,6 +18,7 @@ import net.extrawdw.apps.notisync.testsupport.newHpke
 import net.extrawdw.apps.notisync.testsupport.newSigner
 import net.extrawdw.apps.notisync.testsupport.peerOf
 import net.extrawdw.apps.notisync.testsupport.testChannel
+import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.DataSync
@@ -52,7 +53,7 @@ class NotificationForwardingTest {
         override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
             renders++
         }
-        override fun clear(sourceClientId: ClientId, sourceKey: String) = Unit
+        override fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean) = Unit
     }
 
     @After fun close() = runBlocking { job.cancelAndJoin() }
@@ -63,9 +64,9 @@ class NotificationForwardingTest {
         },
     )
 
-    private fun peer(): ClientId {
+    private fun peer(platform: String = "android"): ClientId {
         val identity = newSigner()
-        trust.peers.value += peerOf(identity, newHpke().publicKeyset, ownDevice = true, platform = "android")
+        trust.peers.value += peerOf(identity, newHpke().publicKeyset, ownDevice = true, platform = platform)
         return identity.clientId
     }
 
@@ -117,6 +118,31 @@ class NotificationForwardingTest {
                     transport.envelopes.flatMap { it.recipientIds() }.toSet(),
                 )
             }
+        }
+    }
+
+    @Test fun quietAnswerFanoutHonorsRemoteFiltersAndForwardingOptOuts() = runBlocking {
+        val android = peer()
+        val ios = peer("ios")
+        val optedOut = peer("ios")
+        val filtered = peer("ios")
+        val forwarding = forwardingStore()
+        val mirror = engine(forwarding)
+        for (origin in OriginPlatform.entries) forwarding.setEnabled(optedOut, origin, false)
+        mirror.onFilterSync(
+            InboundMessage(filtered, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.FILTER, filter = FilterSync(
+                rules = OriginPlatform.entries.map { NotificationFilterRule(it) }, updatedAt = 1L,
+            )),
+        )
+        for (origin in OriginPlatform.entries) {
+            transport.sent.clear()
+            val answer = notification(origin).copy(category = MirrorCategory.CALL,
+                callType = CallType.ONGOING, quietDelivery = true)
+            val count = if (origin == local) mirror.sendOngoingUpdatePrompt(answer, allowIos = true)
+                else mirror.captureLocal(answer)
+            assertEquals(2, count)
+            assertEquals(setOf(android, ios), transport.envelopes.flatMap { it.recipientIds() }.toSet())
         }
     }
 

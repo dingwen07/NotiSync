@@ -20,6 +20,59 @@ import java.io.File
 class SettingsRepositoryTest {
 
     @Test
+    fun quietHoursDefaultsPersistAndAreSeededBeforeFlowCollection() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val file = File.createTempFile("quiet-hours", ".preferences_pb").also { it.delete() }
+        val ds = PreferenceDataStoreFactory.create(scope = scope) { file }
+        val first = SettingsRepository(ds, scope, InMemoryOperationalApplicationState())
+        assertEquals(emptyList<QuietHoursWindow>(), first.globalQuietHours.value)
+        assertEquals(QuietHoursOverride(), first.ancsQuietHours.value)
+        assertEquals(QuietDeliveryBehavior.SILENT, first.quietDeliveryBehavior.value)
+        val windows = listOf(QuietHoursWindow(22 * 60, 7 * 60, setOf(5)))
+        val override = QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, windows)
+        first.setGlobalQuietHours(windows)
+        first.setAncsQuietHours(override)
+        first.setQuietDeliveryBehavior(QuietDeliveryBehavior.SUPPRESS)
+        // No dispatcher work is allowed before reading the recreated repository's initial values.
+        val pausedScope = CoroutineScope(kotlinx.coroutines.test.StandardTestDispatcher())
+        try {
+            val reopened = SettingsRepository(ds, pausedScope, InMemoryOperationalApplicationState())
+            assertEquals(windows, reopened.globalQuietHours.value)
+            assertEquals(override, reopened.ancsQuietHours.value)
+            assertEquals(QuietDeliveryBehavior.SUPPRESS, reopened.quietDeliveryBehavior.value)
+        } finally {
+            pausedScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun quietHoursDecodeRecoveryFiltersInvalidWindowsAndDefaultsMalformedValues() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val file = File.createTempFile("quiet-hours-invalid", ".preferences_pb").also { it.delete() }
+        val ds = PreferenceDataStoreFactory.create(scope = scope) { file }
+        val valid = QuietHoursWindow()
+        val windows = listOf(valid, QuietHoursWindow(240, 240))
+        ds.edit {
+            it[stringPreferencesKey("global_quiet_hours")] = net.extrawdw.notisync.protocol.ProtocolCodec.encodeToJson(windows)
+            it[stringPreferencesKey("ancs_quiet_hours")] = net.extrawdw.notisync.protocol.ProtocolCodec.encodeToJson(
+                QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, windows))
+            it[stringPreferencesKey("quiet_delivery_behavior")] = "\"UNKNOWN\""
+        }
+        val settings = SettingsRepository(ds, scope, InMemoryOperationalApplicationState())
+        assertEquals(listOf(valid), settings.globalQuietHours.value)
+        assertEquals(listOf(valid), settings.ancsQuietHours.value.windows)
+        assertEquals(QuietHoursOverrideMode.CUSTOM, settings.ancsQuietHours.value.mode)
+        assertEquals(QuietDeliveryBehavior.SILENT, settings.quietDeliveryBehavior.value)
+        ds.edit {
+            it[stringPreferencesKey("global_quiet_hours")] = "invalid-json"
+            it[stringPreferencesKey("ancs_quiet_hours")] = "invalid-json"
+        }
+        val reopened = SettingsRepository(ds, scope, InMemoryOperationalApplicationState())
+        assertEquals(emptyList<QuietHoursWindow>(), reopened.globalQuietHours.value)
+        assertEquals(QuietHoursOverride(), reopened.ancsQuietHours.value)
+    }
+
+    @Test
     fun hotspotCommandWatermarksRejectReplaysAndSurviveRepositoryRecreation() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Unconfined)
         val file = File.createTempFile("hotspot-replay", ".preferences_pb").also { it.delete() }

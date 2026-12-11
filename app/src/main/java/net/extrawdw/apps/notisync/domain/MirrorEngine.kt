@@ -1,5 +1,6 @@
 package net.extrawdw.apps.notisync.domain
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import net.extrawdw.apps.notisync.analytics.PerfSpan
@@ -38,20 +39,20 @@ import net.extrawdw.notisync.protocol.Urgency
 /** Which render in a mirror's lifecycle this is — the segmentation axis for `mirror_render` latency: an
  *  ENRICH re-render (after an asset arrives) or ICON_UPGRADE has a very different `latency_ms` than the
  *  INITIAL post, so averaging them together would be meaningless. */
-enum class RenderPhase { INITIAL, ENRICH, REPLAY, ICON_UPGRADE }
+enum class RenderPhase { INITIAL, UPDATE, ENRICH, REPLAY, ICON_UPGRADE }
 
 interface MirrorRenderer {
     /**
-     * Post or update the mirror for [notif]. [silent] suppresses sound and heads-up for this render
-     * (a silent update, replay, or graphics refresh). Otherwise the source flags and channel settings
-     * govern alerting. [phase] labels the render for instrumentation.
+     * Post or update the mirror for [notif]. [silent] and [CapturedNotification.quietDelivery]
+     * suppress new alerts. A silent live update or artwork refresh can preserve an active call screen.
+     * [phase] distinguishes these refreshes from a replay and labels the render for instrumentation.
      */
     fun render(
         notif: CapturedNotification,
         silent: Boolean = false,
         phase: RenderPhase = RenderPhase.INITIAL,
     )
-    fun clear(sourceClientId: ClientId, sourceKey: String)
+    fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean = false)
 }
 
 /** Cancels a local original notification (provider side) when a remote dismissal arrives. */
@@ -143,6 +144,7 @@ class MirrorEngine(
     private val notificationFilters: NotificationFilterStore? = null,
     /** Local per-destination forwarding controls; never applied to filter sync or other features. */
     private val notificationForwarding: NotificationForwardingStore? = null,
+    private val quietHours: QuietHoursPolicy = QuietHoursPolicy(),
 ) {
     @Volatile
     var originalCanceler: OriginalCanceler? = null
@@ -246,7 +248,7 @@ class MirrorEngine(
         channel.onMessage(MessageType.ACTION, ::onAction)
     }
 
-    /** Seal [notif] to the own mesh; returns the number of peer devices it was sealed to. A peer that asked
+    /** Seal [notif], already stamped by [QuietHoursPolicy.atCapture], to the own mesh; returns the number of peer devices it was sealed to. A peer that asked
      *  (over a DATA_SYNC FILTER) not to receive a matching notification is dropped from the recipient set.
      *  [excludeIos] additionally drops iOS peers — the listener sets it for media playback and non-media ongoing
      *  notifications whose apps have not opted into those iOS surfaces (see [notificationRecipients]). */
@@ -256,12 +258,12 @@ class MirrorEngine(
         span: PerfSpan? = null,
     ): Int {
         val excluded = excludedNotificationRecipients(notif)
-        val scope = notificationRecipients(notif, excluded, excludeIos)
+        val recipients = notificationRecipients(notif, excluded, excludeIos)
         val payload = ProtocolCodec.encodeToCbor(notif)
         span?.metric("payload_bytes", payload.size.toLong())
         span?.metric("asset_count", notif.privateRefs().size.toLong())
         val sendStartNanos = System.nanoTime()
-        val n = channel.send(MessageType.NOTIFICATION, payload, scope, Urgency.HIGH)
+        val n = sendNotification(notif, payload, recipients)
         span?.metric("send_ms", (System.nanoTime() - sendStartNanos) / 1_000_000)
         span?.metric("recipient_count", n.toLong())
         rememberTitle(notif)
@@ -283,7 +285,7 @@ class MirrorEngine(
         notif: CapturedNotification,
         excluded: Set<ClientId>,
         excludeIos: Boolean,
-    ): Recipients {
+    ): Recipients.OwnMeshFiltered {
         val requiredCapabilities = buildSet {
             add(Capability.DISPLAY)
             when {
@@ -345,24 +347,17 @@ class MirrorEngine(
     }
 
     /**
-     * Seal a PROMPT in-place update of an already-shown ongoing mirror — a media notification's DRAMATIC
-     * playback change (track change / play↔pause) — over the ALERTING transport ([MessageType.NOTIFICATION] at
-     * [Urgency.HIGH], so FCM HIGH / APNs immediate) rather than the NORMAL-priority quiet channel, so a peer's
-     * media-controls card flips at once instead of coasting. The payload is flagged [CapturedNotification.silentUpdate]
-     * so the consumer renders the refresh in place without a second alert.
-     *
-     * iOS peers are dropped unless [allowIos] (the caller's relevant per-app iOS opt-in), even when capability
-     * routing says the peer can consume the update. Without com.apple.developer.usernotifications.filtering an
-     * iPhone can't render this silently and would re-alert on every change. A peer that asked (over a FILTER) not
-     * to receive a matching notification is still dropped.
-     * Returns the recipient count.
+     * A dramatic media change or call transition refreshes the live mirror at HIGH priority.
+     * [allowIos] is the per-app opt-in. Media uses the existing prompt audience, while a quiet
+     * answered call may also reach an iPhone's Inbox through a background notification.
      */
     suspend fun sendOngoingUpdatePrompt(notif: CapturedNotification, allowIos: Boolean): Int {
         val excluded = excludedNotificationRecipients(notif)
         val marked = notif.copy(silentUpdate = true)
+        val sendToIos = allowIos && quietHours.allowsIosUpdate(marked)
         val recipients = Recipients.OwnMeshFiltered(
             excluded = excluded,
-            excludedPlatforms = if (allowIos) emptySet() else IOS_PLATFORMS,
+            excludedPlatforms = if (sendToIos) emptySet() else IOS_PLATFORMS,
             requiredCapabilities = setOf(
                 Capability.DISPLAY,
                 Capability.PUSH_FILTERING,
@@ -370,9 +365,35 @@ class MirrorEngine(
             ),
         )
         val payload = ProtocolCodec.encodeToCbor(marked)
-        val n = channel.send(MessageType.NOTIFICATION, payload, recipients, Urgency.HIGH)
+        val n = sendNotification(marked, payload, recipients)
         if (n > 0) rememberTitle(marked)
         return n
+    }
+
+    private suspend fun sendNotification(
+        notif: CapturedNotification,
+        payload: ByteArray,
+        recipients: Recipients.OwnMeshFiltered,
+    ): Int {
+        val deliveries = quietHours.deliveries(notif, recipients)
+        suspend fun send(delivery: QuietHoursPolicy.Delivery) =
+            channel.send(MessageType.NOTIFICATION, payload, delivery.recipients, delivery.urgency)
+        if (deliveries.size == 1) return send(deliveries.single())
+        // HIGH live delivery goes first. A failed audience must not hide the other's count; fail only when
+        // nothing was delivered.
+        var sent = 0
+        var failure: Exception? = null
+        for (delivery in deliveries) {
+            try {
+                sent += send(delivery)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (failure == null) failure = e else failure.addSuppressed(e)
+            }
+        }
+        if (sent == 0) failure?.let { throw it }
+        return sent
     }
 
     suspend fun dismissLocal(sourceClientId: ClientId, sourceKey: String, syncToMesh: Boolean = true) {
@@ -533,26 +554,34 @@ class MirrorEngine(
     private fun receiveNotification(notif: CapturedNotification, msg: InboundMessage) {
         val accepted = acceptPostTime(notif.sourceClientId, notif.sourceKey, notif.postTime)
         if (accepted == PostTimeAccept.STALE) return
-        // Remember which relay message delivered this mirror, so a later local dismissal can ack it
-        // (drop the still-queued copy) instead of letting it be redelivered and reappear.
-        ackIndex?.recordMirror(notif.sourceClientId, notif.sourceKey, msg.messageId)
-        // A fresh ringing update can beat the original post. Treat it as the initial call
-        // so it can ring and open the call screen, unless replay requires silence.
-        val presentAsPost = !notif.silentUpdate ||
-            (!msg.forceSilent && promoteQuietRenderToAlert(accepted == PostTimeAccept.FIRST, notif, now()))
-        val silent = msg.forceSilent || !presentAsPost
-        renderer.render(notif, silent, if (silent) RenderPhase.REPLAY else RenderPhase.INITIAL)
-        rememberTitle(notif)
-        if (presentAsPost && !notif.isGroupSummary) {
-            activityLog.add(
-                ActivityEvent.Kind.RECEIVED,
-                originTitle(notif),
-                activityText.fromDevice(peerNameResolver(msg.senderId)),
-                now(),
-                deliveryMode = msg.deliveryMode.ifKnown(),
-            )
+        quietHours.ifDisplayed(notif, renderer) { quiet ->
+            // Remember which relay message delivered this mirror, so a later local dismissal can ack it
+            // (drop the still-queued copy) instead of letting it be redelivered and reappear.
+            ackIndex?.recordMirror(notif.sourceClientId, notif.sourceKey, msg.messageId)
+            // A fresh ringing update can beat the original post. Treat it as the initial call
+            // so it can ring and open the call screen, unless replay requires silence.
+            val mustBeSilent = quiet || msg.forceSilent
+            val presentAsPost = !notif.silentUpdate ||
+                (!mustBeSilent && promoteQuietRenderToAlert(accepted == PostTimeAccept.FIRST, notif, now()))
+            val silent = mustBeSilent || !presentAsPost
+            val phase = when {
+                msg.forceSilent -> RenderPhase.REPLAY
+                presentAsPost -> RenderPhase.INITIAL
+                else -> RenderPhase.UPDATE
+            }
+            renderer.render(notif, silent, phase)
+            rememberTitle(notif)
+            if (presentAsPost && !notif.isGroupSummary) {
+                activityLog.add(
+                    ActivityEvent.Kind.RECEIVED,
+                    originTitle(notif),
+                    activityText.fromDevice(peerNameResolver(msg.senderId)),
+                    now(),
+                    deliveryMode = msg.deliveryMode.ifKnown(),
+                )
+            }
+            fetchGraphicsThenReRender(notif)
         }
-        fetchGraphicsThenReRender(notif)
     }
 
     /**
@@ -741,13 +770,15 @@ class MirrorEngine(
 
     private fun titleKey(sourceClientId: ClientId, sourceKey: String): String =
         "${sourceClientId.value}|$sourceKey"
-
-    private companion object {
-        /** Peer platforms that cannot consume Android group-summary render-control payloads. Lowercase, to
-         *  match [Recipients.OwnMeshFiltered]'s case-insensitive platform compare. */
-        val IOS_PLATFORMS = setOf("ios")
-    }
 }
+
+internal fun CapturedNotification.isCallCapture(): Boolean =
+    category == MirrorCategory.CALL || style == NotificationStyle.CALL || callType != null
+
+internal fun CapturedNotification.isAnsweredCall(): Boolean =
+    callType == CallType.ONGOING ||
+        (callType == null && category == MirrorCategory.CALL &&
+            originPlatform != OriginPlatform.IOS_ANCS && isForegroundService)
 
 /**
  * A RINGING (as opposed to answered/ongoing) incoming call. CallStyle gives the call type directly; a

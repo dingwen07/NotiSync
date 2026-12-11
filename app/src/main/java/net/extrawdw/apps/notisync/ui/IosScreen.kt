@@ -104,6 +104,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import net.extrawdw.apps.notisync.NotiSyncApp
+import net.extrawdw.apps.notisync.data.QuietHoursOverride
 import net.extrawdw.apps.notisync.R
 import net.extrawdw.apps.notisync.ios.IosBridgeSetupPreferences
 import net.extrawdw.apps.notisync.ios.IosBridgeService
@@ -267,6 +268,7 @@ fun IosScreen() {
     val localDisplay by settings.iosLocalDisplay.collectAsStateWithLifecycle()
     val meshMirror by settings.iosMeshMirror.collectAsStateWithLifecycle()
     val mediaMirror by settings.iosMediaMirror.collectAsStateWithLifecycle()
+    val quietHours by settings.ancsQuietHours.collectAsStateWithLifecycle()
     val enabled by registry.enabled.collectAsStateWithLifecycle()
     val discovered by registry.discovered.collectAsStateWithLifecycle()
     val icons by viewModel<IosAppsViewModel>().icons.collectAsStateWithLifecycle()
@@ -504,6 +506,8 @@ fun IosScreen() {
                         localDisplay = localDisplay,
                         meshMirror = meshMirror,
                         mediaMirror = mediaMirror,
+                        quietHours = quietHours,
+                        onQuietHours = { scope.launch { settings.setAncsQuietHours(it) } },
                         onLocal = { on -> scope.launch { settings.setIosLocalDisplay(on) } },
                         onMesh = { on -> scope.launch { settings.setIosMeshMirror(on) } },
                         onMedia = { on -> scope.launch { settings.setIosMediaMirror(on) } },
@@ -1115,10 +1119,19 @@ private fun ForwardingCard(
     localDisplay: Boolean,
     meshMirror: Boolean,
     mediaMirror: Boolean,
+    quietHours: QuietHoursOverride,
+    onQuietHours: (QuietHoursOverride) -> Unit,
     onLocal: (Boolean) -> Unit,
     onMesh: (Boolean) -> Unit,
     onMedia: (Boolean) -> Unit,
 ) {
+    var showQuietHours by rememberSaveable { mutableStateOf(false) }
+    if (showQuietHours) QuietHoursOverrideDialog(
+        title = stringResource(R.string.quiet_hours_title),
+        override = quietHours,
+        onSave = onQuietHours,
+        onDismiss = { showQuietHours = false },
+    )
     Card(
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1138,6 +1151,7 @@ private fun ForwardingCard(
             checked = mediaMirror,
             onCheckedChange = onMedia,
         )
+        QuietHoursRow(quietHoursSummary(quietHours)) { showQuietHours = true }
     }
 }
 

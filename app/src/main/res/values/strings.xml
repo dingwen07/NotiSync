@@ -1205,4 +1205,24 @@
     <string name="hotspot_show_qr">Show Wi-Fi QR code</string>
     <string name="hotspot_qr_hint">Scan this code to join the network.</string>
     <string name="hotspot_qr_close">Close</string>
+    <string name="quiet_hours_title">Quiet hours</string>
+    <string name="quiet_hours_follow_global">Follow global</string>
+    <string name="quiet_hours_off">Off</string>
+    <string name="quiet_hours_custom">Custom</string>
+    <string name="quiet_hours_notifications">Quiet-hours notifications</string>
+    <string name="quiet_hours_deliver_silently">Deliver silently</string>
+    <string name="quiet_hours_dont_show">Don\'t show</string>
+    <string name="quiet_hours_empty">No quiet hours scheduled.</string>
+    <string name="quiet_hours_add">Add time window</string>
+    <string name="quiet_hours_window">Time window</string>
+    <string name="quiet_hours_start">Start</string>
+    <string name="quiet_hours_end">End</string>
+    <string name="quiet_hours_invalid_range">Choose a different end time.</string>
+    <string name="quiet_hours_start_days">Select the days this window starts. An earlier end time falls on the following day.</string>
+    <string name="quiet_hours_overnight_range">%1$s–%2$s (next day)</string>
+    <string name="quiet_hours_select_day">Select at least one day.</string>
+    <string name="quiet_hours_delete">Delete time window</string>
+    <string name="quiet_hours_every_day">Every day</string>
+    <string name="quiet_hours_window_separator">"; "</string>
+    <string name="quiet_hours_day_separator">", "</string>
 </resources>

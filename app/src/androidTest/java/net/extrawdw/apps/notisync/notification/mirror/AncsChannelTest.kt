@@ -1,23 +1,41 @@
 package net.extrawdw.apps.notisync.notification.mirror
 
+import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.content.Context
+import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import net.extrawdw.apps.notisync.NotiSyncApp
 import net.extrawdw.apps.notisync.R
+import net.extrawdw.apps.notisync.appicon.AppStoreIconCache
+import net.extrawdw.apps.notisync.appicon.AppStoreIconProvider
+import net.extrawdw.apps.notisync.appicon.IconFetchResult
+import net.extrawdw.apps.notisync.appicon.IconResolver
+import net.extrawdw.apps.notisync.assets.AssetCache
+import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
+import net.extrawdw.notisync.protocol.MirrorImportance
+import net.extrawdw.notisync.protocol.NotificationAction
+import net.extrawdw.notisync.protocol.NotificationStyle
 import net.extrawdw.notisync.protocol.OriginPlatform
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -45,6 +63,101 @@ class AncsChannelTest {
         manager.notificationChannelGroups.filter {
             it.id.startsWith("group:${bridge.value}:") || it.id.startsWith("group:${otherBridge.value}:")
         }.forEach { manager.deleteNotificationChannelGroup(it.id) }
+    }
+
+    @Test
+    fun appStoreIconArrivalKeepsQuietMirrorSilent() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        try {
+            val icons = AppStoreIconProvider(
+                AppStoreIconCache(dir),
+                fetch = { _, _ -> IconFetchResult.Found(byteArrayOf(1)) },
+                decode = { createBitmap(8, 8) },
+            )
+            val assets = AssetCache(dir)
+            val poster = RemoteNotificationPoster(
+                context, assets, IconResolver(context, assets, appStoreIcons = icons),
+                appStoreIcons = icons, scope = this,
+            )
+            val capture = phone.copy(
+                iosBundleId = phone.packageName, quietDelivery = true, postTime = System.currentTimeMillis(),
+            )
+            val tag = RemoteNotificationPoster.tagOf(capture.sourceClientId, capture.sourceKey)
+            poster.render(capture, silent = true)
+
+            withTimeout(5_000) {
+                var upgraded: Notification?
+                do {
+                    upgraded = manager.activeNotifications.firstOrNull {
+                        it.tag == tag && it.notification.getLargeIcon() != null
+                    }?.notification
+                    if (upgraded == null) delay(25)
+                } while (upgraded == null)
+                // AndroidX setSilent(true) lets only the summary alert when posting a grouped child.
+                assertEquals(Notification.GROUP_ALERT_SUMMARY, upgraded.groupAlertBehavior)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ringingRefreshRetainsTheCallScreenOnlyForAnAlertingCall() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        try {
+            val assets = AssetCache(dir)
+            val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+            val call = phone.copy(
+                style = NotificationStyle.CALL, callType = CallType.INCOMING, importance = MirrorImportance.HIGH,
+                callerName = "Caller", callAnswerIndex = 0, callDeclineIndex = 1,
+                actions = listOf(NotificationAction(0, "Answer"), NotificationAction(1, "Decline")),
+                postTime = System.currentTimeMillis(),
+            )
+            val tag = RemoteNotificationPoster.tagOf(call.sourceClientId, call.sourceKey)
+            var color = android.graphics.Color.BLUE
+            suspend fun post(capture: CapturedNotification, phase: RenderPhase, silent: Boolean): Notification {
+                // Wait for this specific revision even when an artwork refresh has the original post time.
+                val revision = ++color
+                poster.render(capture.copy(accentColor = revision), silent, phase)
+                return withTimeout(5_000) {
+                    var row: Notification?
+                    do {
+                        row = manager.activeNotifications.firstOrNull {
+                            it.tag == tag && it.notification.color == revision
+                        }?.notification
+                        if (row == null) delay(25)
+                    } while (row == null)
+                    row
+                }
+            }
+            val replay = post(call, RenderPhase.REPLAY, silent = true)
+            val anchor = requireNotNull(replay.fullScreenIntent)
+            assertEquals(anchor, post(call, RenderPhase.ENRICH, silent = true).fullScreenIntent)
+            assertEquals(anchor, post(call, RenderPhase.UPDATE, silent = true).fullScreenIntent)
+
+            val live = requireNotNull(post(call, RenderPhase.INITIAL, silent = false).fullScreenIntent)
+            assertNotEquals(anchor, live)
+            val update = call.copy(silentUpdate = true, postTime = call.postTime + 1)
+            for (phase in listOf(RenderPhase.ENRICH, RenderPhase.ICON_UPGRADE, RenderPhase.UPDATE)) {
+                val refresh = post(if (phase == RenderPhase.UPDATE) update else call, phase, silent = true)
+                assertEquals(live, refresh.fullScreenIntent)
+                assertTrue(refresh.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+                assertEquals(Notification.GROUP_ALERT_CHILDREN, refresh.groupAlertBehavior)
+            }
+            val quiet = call.copy(quietDelivery = true, postTime = update.postTime + 1)
+            val quietPost = post(quiet, RenderPhase.INITIAL, silent = false)
+            assertEquals(anchor, quietPost.fullScreenIntent)
+            assertEquals(Notification.GROUP_ALERT_SUMMARY, quietPost.groupAlertBehavior)
+            assertEquals(anchor, post(quiet, RenderPhase.ENRICH, silent = true).fullScreenIntent)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

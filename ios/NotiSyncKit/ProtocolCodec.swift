@@ -679,7 +679,8 @@ nonisolated enum KMPProtocolBridge {
             onlyAlertOnce: value.onlyAlertOnce,
             actions: value.actions.map(fromKmp),
             hasContentIntent: value.hasContentIntent,
-            silentUpdate: value.silentUpdate
+            silentUpdate: value.silentUpdate,
+            quietDelivery: value.quietDelivery
         )
     }
 

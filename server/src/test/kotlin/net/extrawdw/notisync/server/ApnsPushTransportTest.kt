@@ -123,13 +123,32 @@ class ApnsPushTransportTest {
     }
 
     @Test
-    fun notificationRetainsAlertPushTypeAtNormalUrgency() = runBlocking {
+    fun normalNotificationUsesBackgroundPush() = runBlocking {
         val requests = mutableListOf<HttpRequest>()
         val transport = apnsTransport(ApnsResponse(200, ""), requests)
 
         assertEquals(
             PushOutcome.DELIVERED,
             transport.wake(apnsRoute(routeRef = "ABCD1234"), notificationData(), Urgency.NORMAL),
+        )
+
+        val request = requests.single()
+        assertEquals("background", request.headers().firstValue("apns-push-type").orElse(null))
+        assertEquals("5", request.headers().firstValue("apns-priority").orElse(null))
+        val body = requestBody(request)
+        assertTrue(body.contains(""""aps":{"content-available":1}"""))
+        assertFalse(body.contains(""""mutable-content":1"""))
+        assertFalse(body.contains(""""alert":"""))
+    }
+
+    @Test
+    fun highNotificationUsesAlertPushWithMirrorCategory() = runBlocking {
+        val requests = mutableListOf<HttpRequest>()
+        val transport = apnsTransport(ApnsResponse(200, ""), requests)
+
+        assertEquals(
+            PushOutcome.DELIVERED,
+            transport.wake(apnsRoute(routeRef = "ABCD1234"), notificationData(), Urgency.HIGH),
         )
 
         val request = requests.single()

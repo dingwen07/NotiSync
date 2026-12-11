@@ -95,10 +95,18 @@ extension NotiSyncRuntime {
             // stamp below all land in the batch's single save (which must complete before we return true —
             // the caller acks on true, and an acked-but-unpersisted envelope would be lost for good).
             var durablyHandled = true
-            await withCoalescedSaves {
+            var requiresInboxCommit = false
+            let committed = await withCoalescedSaves {
                 switch opened.inbound {
                 case let .notification(n):
                     span.attribute("inbound_kind", "notification")
+                    // A background push can arrive before RootView configures SwiftData.
+                    // Quiet deliveries have only their persisted Inbox and Activity entries.
+                    requiresInboxCommit = n.quietDelivery
+                    if requiresInboxCommit && modelContext == nil {
+                        durablyHandled = false
+                        return
+                    }
                     await renderNotification(n, messageId: opened.env.messageId, mode: mode)
                 case let .dismissal(d):
                     span.attribute("inbound_kind", "dismissal")
@@ -120,7 +128,7 @@ extension NotiSyncRuntime {
                 let s = settings()
                 if s.lastDeliveryMode != mode.rawValue { s.lastDeliveryMode = mode.rawValue }
             }
-            guard durablyHandled else {
+            guard durablyHandled && (!requiresInboxCommit || committed) else {
                 let dedupId = opened.dedupId
                 await Task.detached(priority: .userInitiated) { MessageDedupStore.release(dedupId) }.value
                 span.attribute("result", "not_durable")
@@ -192,8 +200,11 @@ extension NotiSyncRuntime {
         }.value
         let displayMode = prior?.deliveryMode ?? mode.rawValue
         span.attribute("delivery_mode", displayMode)
-        upsertInbox(n, messageId: messageId, identifier: identifier, deliveryMode: displayMode)
-        addActivity(.received, .appLabel, titleArg: n.appLabel, detail: .deliveryMode, detailArg: displayMode)
+        let inserted = upsertInbox(n, messageId: messageId, identifier: identifier, deliveryMode: displayMode)
+        // A retry after a failed save can find the earlier attempt's rows in the same context.
+        if !n.quietDelivery || inserted {
+            addActivity(.received, .appLabel, titleArg: n.appLabel, detail: .deliveryMode, detailArg: displayMode)
+        }
         // Dismissed at the source before this copy arrived (out-of-order or replayed delivery): keep the
         // Inbox row — marked dismissed — but never resurrect the banner. A copy NEWER than its tombstone
         // clears it inside `shouldSuppress` (the source re-posted the key) and renders normally.
@@ -213,6 +224,7 @@ extension NotiSyncRuntime {
             NotificationFilterStore.shouldFilterNotification(n)
         }.value
         guard !filtered else { span.attribute("result", "filtered"); return }
+        guard !n.quietDelivery else { span.attribute("result", "quiet_delivery"); return }
         if n.style == .MESSAGING, !n.messages.isEmpty {
             // Register the category (channel mapping or mirrored action row) before posting under it (#15).
             let categoryIdentifier = await Task.detached(priority: .userInitiated) {

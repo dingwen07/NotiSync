@@ -25,6 +25,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -68,6 +71,13 @@ internal fun AppConfigSheet(
     val seen by appConfig.seenChannels.collectAsStateWithLifecycle()
     val cfg = configs[app.packageName] ?: PerAppConfig()
     val channels = seen[app.packageName].orEmpty()
+    var showQuietHours by rememberSaveable { mutableStateOf(false) }
+    if (showQuietHours) QuietHoursOverrideDialog(
+        title = stringResource(R.string.quiet_hours_title),
+        override = cfg.quietHours,
+        onSave = { appConfig.setQuietHours(app.packageName, it) },
+        onDismiss = { showQuietHours = false },
+    )
 
     AdaptiveDetailSheet(
         onDismissRequest = onDismiss,
@@ -124,6 +134,8 @@ internal fun AppConfigSheet(
                         checked = cfg.mirrorMediaPlaybackToIos,
                         onCheckedChange = { appConfig.setMirrorMediaPlaybackToIos(app.packageName, it) },
                     )
+
+                    QuietHoursRow(quietHoursSummary(cfg.quietHours)) { showQuietHours = true }
 
                     if (!wide) HorizontalDivider(Modifier.padding(horizontal = 20.dp))
                 }
