@@ -57,7 +57,7 @@ class MirrorEngineTest {
         var lastPhase: RenderPhase? = null
         val cleared = mutableListOf<Pair<ClientId, String>>()
         val clearedRingingCalls = mutableListOf<Pair<ClientId, String>>()
-        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
             renders++
             lastPhase = phase
             if (silent) silentRenders++

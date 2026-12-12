@@ -154,6 +154,7 @@ import net.extrawdw.notisync.peer.transport.ifKnown
 import net.extrawdw.apps.notisync.trust.DurableTrustMutations
 import net.extrawdw.apps.notisync.trust.TrustActionReceiver
 import net.extrawdw.apps.notisync.work.EpochMaintenanceWorker
+import net.extrawdw.apps.notisync.work.MirrorExpiryWorker
 import net.extrawdw.apps.notisync.work.RelayDrainWorker
 import net.extrawdw.apps.notisync.data.InboxInsertResult
 import net.extrawdw.notisync.protocol.Capability
@@ -824,6 +825,9 @@ class AppGraph(private val app: Application) {
             notificationForwarding = notificationForwarding,
             quietHours = quietHours,
         )
+        mirror.lifecycle.startExpiryTracking(poster.postedExpirations()) { needed ->
+            MirrorExpiryWorker.setScheduled(app, needed)
+        }
         mirrorEngine = mirror
         // iOS notification bridge (ANCS over BLE): a discovered-app registry (per-bundle-id opt-in) and the
         // BLE manager that turns ANCS events into CapturedNotifications, then dispatches them to local display

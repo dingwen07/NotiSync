@@ -62,7 +62,7 @@ class AncsSessionTest {
         assertEquals(Urgency.HIGH, policy.deliveries(answer, audience).single().urgency)
         val shown = mutableListOf<CallType?>()
         val lifecycle = MirrorLifecycle(object : MirrorRenderer {
-            override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+            override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
                 assertTrue(silent)
                 shown.add(notif.callType)
             }

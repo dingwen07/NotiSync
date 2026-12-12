@@ -7,6 +7,9 @@ import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.DismissEvent
 import net.extrawdw.notisync.protocol.MessageType
+import net.extrawdw.notisync.protocol.MirrorCategory
+import net.extrawdw.notisync.protocol.NotificationStyle
+import net.extrawdw.notisync.protocol.OriginPlatform
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -23,8 +26,10 @@ class MirrorLifecycleTest {
     private val inbound = InboundMessage(source, true, MessageType.NOTIFICATION, ByteArray(0))
     private val effects = CopyOnWriteArrayList<String>()
     private val upgrades = mutableListOf<() -> Unit>()
+    private val deadlines = mutableListOf<Long?>()
     private val renderer = object : MirrorRenderer {
-        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
+            deadlines.add(expiresAt)
             effects.add("$phase ${notif.postTime} silent=$silent")
         }
 
@@ -37,6 +42,79 @@ class MirrorLifecycleTest {
         }
     }
     private val quiet = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+
+    @Test fun onlyLiveControlsAndOngoingChildrenHaveAnIdleDeadline() {
+        val call = item.copy(category = MirrorCategory.CALL, isOngoing = true)
+        assertNull(item.mirrorLifetimeMs())
+        assertNull(call.mirrorLifetimeMs()) // Ringing, despite the source flag.
+        assertNull(call.copy(callType = CallType.SCREENING).mirrorLifetimeMs())
+        assertNull(call.copy(isOngoing = false, originPlatform = OriginPlatform.IOS_ANCS).mirrorLifetimeMs())
+        assertNull(item.copy(isGroupSummary = true, isOngoing = true).mirrorLifetimeMs())
+        val twoHours = TimeUnit.HOURS.toMillis(2)
+        assertEquals(twoHours, call.copy(isForegroundService = true).mirrorLifetimeMs())
+        assertEquals(twoHours, item.copy(callType = CallType.ONGOING).mirrorLifetimeMs())
+        assertEquals(twoHours, item.copy(style = NotificationStyle.MEDIA).mirrorLifetimeMs())
+        assertEquals(twoHours, item.copy(style = NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW).mirrorLifetimeMs())
+        assertEquals(TimeUnit.HOURS.toMillis(24), item.copy(isOngoing = true).mirrorLifetimeMs())
+    }
+
+    @Test fun expiryUsesReceiptTimeAndRetiresOnlyTheExpiredSourceVersion() {
+        var now = 10_000L
+        val schedule = mutableListOf<Boolean>()
+        val lifecycle = MirrorLifecycle(renderer, quiet, now = { now })
+        lifecycle.startExpiryTracking(emptyList()) { schedule.add(it) }
+        val call = item.copy(callType = CallType.ONGOING)
+        lifecycle.receive(call, inbound)
+        now += CALL_MEDIA_IDLE_MS - 1
+        val duplicate = requireNotNull(lifecycle.receive(call, inbound))
+        duplicate.enrich()
+        upgrades.last().invoke()
+        assertEquals(List(4) { 10_000L + CALL_MEDIA_IDLE_MS }, deadlines)
+        lifecycle.expireStaleMirrors()
+        assertEquals(4, effects.size)
+        now++
+        lifecycle.expireStaleMirrors()
+        lifecycle.expireStaleMirrors()
+        duplicate.enrich()
+        upgrades.last().invoke()
+        assertEquals(5, effects.size)
+        assertEquals("clear ringingOnly=false", effects.last())
+        assertEquals(listOf(false, true, false), schedule)
+        assertNull(lifecycle.receive(call, inbound))
+        // This source's clock is far behind the receiver's.
+        requireNotNull(lifecycle.receive(call.copy(postTime = call.postTime + 1), inbound))
+        assertEquals(now + CALL_MEDIA_IDLE_MS, deadlines.last())
+    }
+
+    @Test fun freshUpdateAndOrdinaryReplacementSupersedeOldDeadlines() {
+        var now = 1_000L
+        val lifecycle = MirrorLifecycle(renderer, quiet, now = { now })
+        val media = item.copy(style = NotificationStyle.MEDIA)
+        lifecycle.renderLocal(media, RenderPhase.INITIAL)
+        now += CALL_MEDIA_IDLE_MS - 10
+        lifecycle.renderLocal(media.copy(postTime = 91L), RenderPhase.UPDATE)
+        now += 10
+        lifecycle.expireStaleMirrors()
+        assertEquals(2, effects.size)
+        lifecycle.renderLocal(item.copy(postTime = 92L), RenderPhase.UPDATE)
+        now += ONGOING_IDLE_MS
+        lifecycle.expireStaleMirrors()
+        assertEquals(3, effects.size)
+        assertNull(deadlines.last())
+    }
+
+    @Test fun startupSweepsOverdueMirrorsAndDismissalStopsTheLastScheduledCheck() {
+        val schedule = mutableListOf<Boolean>()
+        val lifecycle = MirrorLifecycle(renderer, quiet, now = { 500L })
+        val old = MirrorExpiry(source, "old", 25L, 500L)
+        val live = MirrorExpiry(source, "live", 35L, 501L)
+        lifecycle.startExpiryTracking(listOf(old, live)) { schedule.add(it) }
+        assertEquals(listOf("clear ringingOnly=false"), effects)
+        lifecycle.dismissRemote(DismissEvent(source, "live", 34L))
+        assertEquals(listOf(true), schedule)
+        lifecycle.dismissLocal(source, "live")
+        assertEquals(listOf(true, false), schedule)
+    }
 
     @Test fun suppressedAnswerCannotRunBetweenAcceptanceAndTheRingingPost() {
         val accepted = CountDownLatch(1)

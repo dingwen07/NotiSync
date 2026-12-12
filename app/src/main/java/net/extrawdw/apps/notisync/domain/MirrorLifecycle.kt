@@ -11,6 +11,19 @@ import java.util.Collections
  *  INITIAL post, so averaging them together would be meaningless. */
 enum class RenderPhase { INITIAL, UPDATE, ENRICH, REPLAY, ICON_UPGRADE }
 
+internal const val CALL_MEDIA_IDLE_MS = 2 * 60 * 60 * 1_000L
+internal const val ONGOING_IDLE_MS = 24 * 60 * 60 * 1_000L
+
+internal fun CapturedNotification.mirrorLifetimeMs(): Long? = when {
+    isGroupSummary || isRingingCall() -> null // Ringing already has a short Android timeout.
+    isAnsweredCall() || isMediaPlaybackStyle() -> CALL_MEDIA_IDLE_MS
+    isOngoing -> ONGOING_IDLE_MS
+    else -> null
+}
+
+/** Only the receiver owns the deadline. The source post time identifies which version it covers. */
+internal data class MirrorExpiry(val client: ClientId, val source: String, val postTime: Long, val expiresAt: Long)
+
 interface MirrorRenderer {
     /**
      * Post or update the mirror for [notif]. [silent] and [CapturedNotification.quietDelivery]
@@ -21,6 +34,7 @@ interface MirrorRenderer {
         notif: CapturedNotification,
         silent: Boolean = false,
         phase: RenderPhase = RenderPhase.INITIAL,
+        expiresAt: Long? = null,
     )
     /** Resolve optional public artwork off the render path. The lifecycle checks the revision on completion. */
     fun requestIconUpgrade(notif: CapturedNotification, onReady: () -> Unit) {}
@@ -77,6 +91,46 @@ internal class MirrorLifecycle(
     private val locks = Array(64) { Any() }
     private fun lock(key: Key) = locks[key.hashCode().mod(locks.size)]
 
+    // Separate from the artwork LRU: a quiet call can outlive many unrelated messages. The posted
+    // notifications carry the same metadata across process death. Do not retain their content here.
+    private val expirations = mutableMapOf<Key, MirrorExpiry>()
+    private var scheduleSweep: (Boolean) -> Unit = {}
+
+    /** Called at startup, before live delivery and bridge callbacks can render anything. */
+    fun startExpiryTracking(posted: List<MirrorExpiry>, schedule: (Boolean) -> Unit) {
+        for (row in posted) {
+            val key = Key(row.client, row.source)
+            expirations[key] = row
+            revisions[key] = Revision(row.postTime)
+        }
+        expireStaleMirrors()
+        scheduleSweep = schedule
+        schedule(expirations.isNotEmpty())
+    }
+
+    private fun track(key: Key, expiry: MirrorExpiry?) = synchronized(expirations) {
+        val wasEmpty = expirations.isEmpty()
+        if (expiry == null) expirations.remove(key) else expirations[key] = expiry
+        if (wasEmpty != expirations.isEmpty()) scheduleSweep(expirations.isNotEmpty())
+    }
+
+    fun expireStaleMirrors() {
+        val cutoff = now()
+        val due = synchronized(expirations) { expirations.values.filter { it.expiresAt <= cutoff } }
+        for (row in due) {
+            val key = Key(row.client, row.source)
+            synchronized(lock(key)) {
+                // Delivery can replace a row between taking the snapshot and acquiring its lock.
+                if (synchronized(expirations) { expirations[key] } !== row) return@synchronized
+                // Retire only this source version. A newer (even delayed) post can still appear.
+                // A newer suppressed post may own the watermark while the old row is still visible.
+                if (recordDismissal(key, row.postTime)) acks?.onDismissed(key.client, key.source)
+                renderer.clear(key.client, key.source)
+                track(key, null)
+            }
+        }
+    }
+
     class Post(
         val notification: CapturedNotification,
         val isInitial: Boolean,
@@ -119,18 +173,27 @@ internal class MirrorLifecycle(
         // A suppressed transition can retire controls without revealing its content or syncing a dismissal.
         when {
             local.isAnsweredCall() -> renderer.clear(key.client, key.source, ringingOnly = true)
-            local.isMediaPlaybackStyle() -> renderer.clear(key.client, key.source)
+            local.isMediaPlaybackStyle() -> {
+                track(key, null)
+                renderer.clear(key.client, key.source)
+            }
         }
         return null
     }
 
     private fun show(key: Key, local: CapturedNotification, silent: Boolean, phase: RenderPhase, isInitial: Boolean): Post {
         val revision = revisions[key]
-        renderer.render(local, silent, phase)
+        val expiry = local.mirrorLifetimeMs()?.let { lifetime ->
+            val previous = synchronized(expirations) { expirations[key] }
+            previous?.takeIf { it.postTime == local.postTime }
+                ?: MirrorExpiry(key.client, key.source, local.postTime, now() + lifetime)
+        }
+        renderer.render(local, silent, phase, expiry?.expiresAt)
+        track(key, expiry)
         fun refresh(artwork: RenderPhase) {
             synchronized(lock(key)) {
                 if (revision != null && revisions[key] === revision) {
-                    renderer.render(local, silent = true, phase = artwork)
+                    renderer.render(local, silent = true, phase = artwork, expiresAt = expiry?.expiresAt)
                 }
             }
         }
@@ -142,6 +205,7 @@ internal class MirrorLifecycle(
         val key = Key(client, source)
         synchronized(lock(key)) {
             revisions.remove(key)
+            track(key, null)
             renderer.clear(client, source)
         }
     }
@@ -154,6 +218,7 @@ internal class MirrorLifecycle(
             val at = maxOf(now(), revisions[key]?.postTime ?: Long.MIN_VALUE)
             acks?.onDismissed(client, source)
             recordDismissal(key, at)
+            track(key, null)
             renderer.clear(client, source)
             return DismissEvent(client, source, at)
         }
@@ -163,6 +228,7 @@ internal class MirrorLifecycle(
         val key = Key(event.sourceClientId, event.sourceKey)
         synchronized(lock(key)) {
             if (!recordDismissal(key, event.dismissedAt)) return false
+            track(key, null)
             renderer.clear(key.client, key.source)
             return true
         }

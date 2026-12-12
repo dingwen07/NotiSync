@@ -50,7 +50,7 @@ class NotificationForwardingTest {
     private val filters = NotificationFilterStore(scope, InMemoryOperationalApplicationState())
     private val renderer = object : MirrorRenderer {
         var renders = 0
-        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
             renders++
         }
         override fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean) = Unit

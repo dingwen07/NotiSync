@@ -52,9 +52,13 @@ import net.extrawdw.apps.notisync.analytics.perfTrace
 import net.extrawdw.apps.notisync.appicon.AppStoreIconProvider
 import net.extrawdw.apps.notisync.appicon.IconResolver
 import net.extrawdw.apps.notisync.assets.AssetCache
+import net.extrawdw.apps.notisync.domain.CALL_MEDIA_IDLE_MS
 import net.extrawdw.apps.notisync.domain.MirrorEngine
+import net.extrawdw.apps.notisync.domain.MirrorExpiry
 import net.extrawdw.apps.notisync.domain.MirrorRenderer
+import net.extrawdw.apps.notisync.domain.ONGOING_IDLE_MS
 import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.apps.notisync.domain.isAnsweredCall
 import net.extrawdw.apps.notisync.domain.isFreshCall
 import net.extrawdw.apps.notisync.domain.isCallCapture
 import net.extrawdw.apps.notisync.domain.isRingingCall
@@ -390,6 +394,7 @@ private object MirrorNotificationExtras {
     const val BASE_CHANNEL = "net.extrawdw.apps.notisync.mirror.BASE_CHANNEL"
     const val SOURCE_CLIENT = "net.extrawdw.apps.notisync.mirror.SOURCE_CLIENT"
     const val SOURCE_KEY = "net.extrawdw.apps.notisync.mirror.SOURCE_KEY"
+    const val EXPIRES_AT = "net.extrawdw.apps.notisync.mirror.EXPIRES_AT"
     const val CLEARABLE = "net.extrawdw.apps.notisync.mirror.CLEARABLE"
     const val GROUP_KEY = "net.extrawdw.apps.notisync.mirror.GROUP_KEY"
     const val GROUP_TITLE = "net.extrawdw.apps.notisync.mirror.GROUP_TITLE"
@@ -435,7 +440,7 @@ class RemoteNotificationPoster(
      *  leaving the channel's importance untouched, so the next live notification on the same (HIGH) channel
      *  still alerts. Never lower a channel's importance to mute one post (see MirrorChannels.ensure). Source
      *  update alerting is carried by raw [CapturedNotification.onlyAlertOnce] plus group-summary alert behavior. */
-    override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+    override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
         // No POST_NOTIFICATIONS → notify() is a silent no-op (and throws SecurityException on some
         // OEMs); skip the channel/shortcut/asset work entirely rather than build a notification we
         // can't post. Mirrors the guard in AppGraph.onTrustPrompt.
@@ -468,12 +473,35 @@ class RemoteNotificationPoster(
                 notif, silent || notif.quietDelivery || artwork || ringingUpdate, span,
                 keepCallScreen = keepScreen,
                 mediaRefresh = artwork && notif.isMediaPlaybackStyle(),
+                expiresAt = expiresAt,
             )
         }
     }
 
     // Only ringing mirrors receive this timeout. It also identifies rows posted before a process restart.
     private fun Notification.isRingingMirror(): Boolean = timeoutAfter == CALL_RING_TIMEOUT_MS
+
+    /** Restore deadlines from our own children, including stuck rows posted before the upgrade.
+     * Android's postTime is local receipt time. Notification.when is the original source version. */
+    internal fun postedExpirations(): List<MirrorExpiry> = activeNotifications().mapNotNull { row ->
+        val n = row.notification
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0 || n.isRingingMirror()) return@mapNotNull null
+        val client = ClientId(n.extras.getString(MirrorNotificationExtras.SOURCE_CLIENT) ?: return@mapNotNull null)
+        val source = n.extras.getString(MirrorNotificationExtras.SOURCE_KEY) ?: return@mapNotNull null
+        if (row.tag != tagOf(client, source)) return@mapNotNull null
+        val deadline = if (n.extras.containsKey(MirrorNotificationExtras.EXPIRES_AT)) {
+            n.extras.getLong(MirrorNotificationExtras.EXPIRES_AT)
+        } else {
+            val lifetime = when {
+                n.extras.getInt(Notification.EXTRA_CALL_TYPE) == Notification.CallStyle.CALL_TYPE_ONGOING ||
+                    n.extras.containsKey(Notification.EXTRA_MEDIA_SESSION) -> CALL_MEDIA_IDLE_MS
+                row.isOngoing -> ONGOING_IDLE_MS
+                else -> return@mapNotNull null
+            }
+            row.postTime + lifetime
+        }
+        MirrorExpiry(client, source, n.`when`, deadline)
+    }
 
     /** The render body, after the POST_NOTIFICATIONS guard. Traced as `mirror_render` by [render]. */
     private fun renderGranted(
@@ -482,6 +510,7 @@ class RemoteNotificationPoster(
         span: PerfSpan,
         keepCallScreen: Boolean = false,
         mediaRefresh: Boolean = false,
+        expiresAt: Long?,
     ) {
         // Prefer the originating device's name (e.g. the bridged iPhone) over this sender's own name, so an
         // iOS mirror reads "WhatsApp (Dingwen's iPhone)", not the Android bridge phone's name.
@@ -525,6 +554,10 @@ class RemoteNotificationPoster(
         // Toast/feedback label for tap + UI-opening actions: where the user should look next.
         val originLabel = groupDeviceName ?: notif.sourceClientId.shortForm()
         val ringingCall = notif.isRingingCall()
+        // Android can make an ongoing CallStyle row impossible to swipe. Keep the native style
+        // and the explicit call controls, but let the user remove the local copy independently.
+        val ongoing = notif.isOngoing && !notif.isCallCapture() && !notif.isMediaPlaybackStyle()
+        val syncDismissal = notif.isClearable && !ringingCall && !notif.isAnsweredCall()
         val liveUpdate = notif.liveUpdate
         val nativeLiveProgress = liveUpdate?.progress?.let(::normalizeLiveProgress)
         // A stale ringing call (postTime older than STALE_CALL_RING_MS) still posts, but must not ring or pop
@@ -578,28 +611,15 @@ class RemoteNotificationPoster(
             // summary (for example WhatsApp) are mirrored by silencing this durable child row and letting the
             // forwarded source summary carry the alert, not by rewriting this flag.
             .setOnlyAlertOnce(notif.onlyAlertOnce)
-            // Mirror the source's ongoing nature: on minSdk 34+ an ongoing notification is user-dismissible
-            // (individual swipe) yet exempt from "Clear all" and sorted with other ongoing posts, matching how
-            // the source app presents it. A local swipe of such a mirror does NOT sync back (see [deleteIntent]
-            // / MirrorEngine.dismissLocal) since a non-clearable source can't be cleared on its origin.
-            // A RINGING incoming call is deliberately NOT marked ongoing: that makes the mirror user-dismissible
-            // and lets setTimeoutAfter (below) be honored, so a phantom ring can't get stuck. An answered/ongoing
-            // call stays ongoing (sticky, live). A MEDIA mirror is also NOT ongoing so it can be dismissed from
-            // THIS device — no foreground service holds it here (unlike the source), and it re-appears on the
-            // next real playback update if the source is still going.
-            .setOngoing(notif.isOngoing && !ringingCall && !notif.isMediaPlaybackStyle())
+            .setOngoing(ongoing)
             .setWhen(notif.postTime)
             .setShowWhen(true)
             .setPriority(toPriority(notif.importance))
             .setGroup(receiverGroupKey)
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-            // Call-dismissal protection is NOT special-cased here: a live call's dismissal is stopped at the ANCS
-            // choke point instead (IosBridgeManager.dismissOnIphone consults liveCallKeys), so a swipe / auto-
-            // dismiss / timeout can't Decline or Hang-up. That single guard is race-free (liveCallKeys is kept in
-            // lockstep with uidToKey) and covers every dismissal path, so the delete intent stays plain — clearable
-            // just follows the source's own flag.
-            .setDeleteIntent(deleteIntent(notif.sourceClientId, notif.sourceKey, id, notif.isClearable))
-            .addExtras(mirrorExtras(notif, receiverGroupKey, receiverGroupTitle, parentChannelId))
+            // Direct and group swipes must agree, even for a clearable source or a bridged call.
+            .setDeleteIntent(deleteIntent(notif.sourceClientId, notif.sourceKey, id, syncDismissal))
+            .addExtras(mirrorExtras(notif, receiverGroupKey, receiverGroupTitle, parentChannelId, syncDismissal, expiresAt))
         if (notif.hasContentIntent) {
             builder.setContentIntent(if (virtualDisplayNotificationEligible(notif)) {
                 virtualDisplayTapIntent(notif, id, tag)
@@ -612,9 +632,7 @@ class RemoteNotificationPoster(
         // ProgressStyle itself is eligible; without progress, Android accepts standard, BigText, and CallStyle.
         val promotedStyleEligible = nativeLiveProgress != null || notif.style == NotificationStyle.DEFAULT ||
             notif.style == NotificationStyle.BIG_TEXT || notif.style == NotificationStyle.CALL
-        if (liveUpdate?.requestPromotedOngoing == true && notif.isOngoing && !ringingCall &&
-            !notif.isMediaPlaybackStyle() && !notif.isColorized && promotedStyleEligible
-        ) {
+        if (liveUpdate?.requestPromotedOngoing == true && ongoing && !notif.isColorized && promotedStyleEligible) {
             builder.setRequestPromotedOngoing(true)
         }
         // CallStyle builds its own Answer/Decline/Hang-up buttons from the mirrored answer/decline/hang-up
@@ -636,8 +654,7 @@ class RemoteNotificationPoster(
         // HIGH importance; CallRinger provides the ring.
         // Auto-clear a ringing incoming-call mirror after the ring window, in case the source's removal never
         // syncs (network/broker) and leaves a phantom call. The OS then fires the delete intent, which is
-        // local-only for a non-clearable source — it never declines the real call. Honored because a ringing
-        // call is not marked ongoing (setOngoing above). Answered/ongoing calls get no timeout.
+        // local-only for a live call. The periodic sweep handles answered calls separately.
         if (ringingCall) {
             builder.setTimeoutAfter(CALL_RING_TIMEOUT_MS)
             // Posted silent (the ringtone is CallRinger's job), so attach the dedicated incoming-call activity
@@ -928,12 +945,15 @@ class RemoteNotificationPoster(
         receiverGroupKey: String,
         receiverGroupTitle: String,
         baseChannelId: String,
+        syncDismissal: Boolean,
+        expiresAt: Long?,
     ) =
         Bundle().apply {
             putString(MirrorNotificationExtras.BASE_CHANNEL, baseChannelId)
             putString(MirrorNotificationExtras.SOURCE_CLIENT, notif.sourceClientId.value)
             putString(MirrorNotificationExtras.SOURCE_KEY, notif.sourceKey)
-            putBoolean(MirrorNotificationExtras.CLEARABLE, notif.isClearable)
+            putBoolean(MirrorNotificationExtras.CLEARABLE, syncDismissal)
+            if (expiresAt != null) putLong(MirrorNotificationExtras.EXPIRES_AT, expiresAt)
             putString(MirrorNotificationExtras.GROUP_KEY, receiverGroupKey)
             putString(MirrorNotificationExtras.GROUP_TITLE, receiverGroupTitle)
             putString(MirrorNotificationExtras.PACKAGE, notif.packageName)
@@ -994,10 +1014,13 @@ class RemoteNotificationPoster(
                 }
                 return
             }
-            if (children.size < 2) {
-                compat.cancel(summaryTag, summaryTag.hashCode())
+            if (children.isEmpty()) {
+                if (excludeChildTag != null) compat.cancel(summaryTag, summaryTag.hashCode())
                 return
             }
+            // Cancelling an existing summary also removes its children on Android. Update the count
+            // down to one, but don't create a summary for a lone notification in the first place.
+            if (children.size == 1 && active.none { it.tag == summaryTag }) return
         } else if (children.isEmpty()) {
             scheduleOrphanSourceSummaryCleanup(groupKey)
         } else {

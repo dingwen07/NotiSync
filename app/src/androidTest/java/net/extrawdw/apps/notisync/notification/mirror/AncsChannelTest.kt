@@ -10,8 +10,11 @@ import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.NetworkType
+import androidx.work.WorkManager
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -24,9 +27,12 @@ import net.extrawdw.apps.notisync.appicon.IconResolver
 import net.extrawdw.apps.notisync.assets.AssetCache
 import net.extrawdw.apps.notisync.data.MessageStore
 import net.extrawdw.apps.notisync.data.QuietDeliveryBehavior
+import net.extrawdw.apps.notisync.domain.CALL_MEDIA_IDLE_MS
 import net.extrawdw.apps.notisync.domain.MirrorLifecycle
+import net.extrawdw.apps.notisync.domain.ONGOING_IDLE_MS
 import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.apps.notisync.work.MirrorExpiryWorker
 import net.extrawdw.notisync.peer.channel.InboundMessage
 import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.MessageType
@@ -162,6 +168,155 @@ class AncsChannelTest {
             assertEquals(Notification.GROUP_ALERT_SUMMARY, quietPost.groupAlertBehavior)
             assertEquals(anchor, post(quiet, RenderPhase.ENRICH, silent = true).fullScreenIntent)
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun answeredCall(clearable: Boolean) = phone.copy(
+        style = NotificationStyle.CALL, callType = CallType.ONGOING, callerName = "Caller",
+        isOngoing = true, isClearable = clearable, callHangUpIndex = 0,
+        actions = listOf(NotificationAction(0, "Hang up")), postTime = System.currentTimeMillis() - 60_000L,
+    )
+
+    @Test
+    fun answeredCallKeepsCallStyleAndExpiresAfterRestart() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+        val call = answeredCall(clearable = true)
+        val tag = RemoteNotificationPoster.tagOf(bridge, call.sourceKey)
+        fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }
+        var now = System.currentTimeMillis()
+        val deadline = now + CALL_MEDIA_IDLE_MS
+        try {
+            val lifecycle = MirrorLifecycle(poster, QuietHoursPolicy(), now = { now })
+            lifecycle.renderLocal(call, RenderPhase.INITIAL)
+            withTimeout(5_000) { while (row() == null) delay(25) }
+            val sbn = requireNotNull(row())
+            val n = sbn.notification
+            assertTrue(sbn.isClearable)
+            assertTrue(!sbn.isOngoing)
+            assertTrue(!n.isMirrorClearable()) // A group swipe must also stay local.
+            assertEquals(Notification.CallStyle::class.java.name, n.extras.getString(Notification.EXTRA_TEMPLATE))
+            assertEquals(Notification.CallStyle.CALL_TYPE_ONGOING, n.extras.getInt(Notification.EXTRA_CALL_TYPE))
+            assertNotNull(n.actions.single().actionIntent)
+            assertNotNull(n.deleteIntent)
+            val restored = poster.postedExpirations().filter { it.client == bridge }
+            assertEquals(deadline, restored.single().expiresAt)
+            assertEquals(call.postTime, restored.single().postTime)
+            now = deadline - 1
+            val restarted = MirrorLifecycle(poster, QuietHoursPolicy(), now = { now })
+            restarted.startExpiryTracking(restored) {}
+            assertNotNull(row())
+            now++
+            restarted.expireStaleMirrors()
+            withTimeout(5_000) { while (row() != null) delay(25) }
+        } finally {
+            poster.clear(bridge, call.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupRetiresAnOldNonDismissibleCallWithoutDeadlineMetadata() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+        val call = answeredCall(clearable = false)
+        val tag = RemoteNotificationPoster.tagOf(bridge, call.sourceKey)
+        fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }
+        try {
+            // Recreate the old combination of a CallStyle template, ongoing flag and no local deadline.
+            poster.render(call, silent = true)
+            withTimeout(5_000) { while (row() == null) delay(25) }
+            val legacy = requireNotNull(row()).notification
+            // Post as a new notification. Android can shed an immediate same-tag update in a busy suite.
+            manager.cancel(tag, tag.hashCode())
+            withTimeout(5_000) { while (row() != null) delay(25) }
+            legacy.flags = legacy.flags or Notification.FLAG_ONGOING_EVENT
+            manager.notify(tag, tag.hashCode(), legacy)
+            withTimeout(5_000) { while (row()?.isOngoing != true) delay(25) }
+            val due = requireNotNull(row()).postTime + CALL_MEDIA_IDLE_MS
+            val old = poster.postedExpirations().filter { it.client == bridge }
+            assertEquals(due, old.single().expiresAt)
+            val restarted = MirrorLifecycle(poster, QuietHoursPolicy(), now = { due })
+            restarted.startExpiryTracking(old) { assertTrue(!it) }
+            withTimeout(5_000) { while (row() != null) delay(25) }
+        } finally {
+            poster.clear(bridge, call.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun liveCallSchedulesOneOfflineSweepAndItsDeleteIntentStopsIt() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val lifecycle = requireNotNull((context as NotiSyncApp).awaitGraphReady()?.mirrorEngine).lifecycle
+        val work = WorkManager.getInstance(context)
+        fun activeWork() = work.getWorkInfosByTag(MirrorExpiryWorker::class.java.name)
+            .get(5, TimeUnit.SECONDS).filterNot { it.state.isFinished }
+        assumeTrue(activeWork().isEmpty())
+        val call = phone.copy(callType = CallType.ONGOING, postTime = System.currentTimeMillis(), isClearable = false)
+        val tag = RemoteNotificationPoster.tagOf(bridge, call.sourceKey)
+        fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }
+        try {
+            lifecycle.renderLocal(call, RenderPhase.INITIAL)
+            lifecycle.renderLocal(call.copy(postTime = call.postTime + 1), RenderPhase.UPDATE)
+            withTimeout(5_000) { while (row() == null || activeWork().isEmpty()) delay(25) }
+            val sweep = activeWork().single()
+            assertEquals(TimeUnit.MINUTES.toMillis(15), sweep.periodicityInfo?.repeatIntervalMillis)
+            assertEquals(NetworkType.NOT_REQUIRED, sweep.constraints.requiredNetworkType)
+            requireNotNull(row()).notification.deleteIntent.send()
+            withTimeout(5_000) { while (row() != null || activeWork().isNotEmpty()) delay(25) }
+        } finally {
+            lifecycle.clearLocal(bridge, call.sourceKey)
+        }
+    }
+
+    @Test
+    fun sweepReleasesMediaSessionAndPreservesOrdinaryAndLongerLivedSiblings() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val sessions = MirrorMediaSessions(context) { _, _, _, _, _, _ -> }
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets), mediaSessions = sessions)
+        val start = System.currentTimeMillis()
+        val ordinary = phone.copy(postTime = start)
+        val media = ordinary.copy(sourceKey = "media", style = NotificationStyle.MEDIA, title = "Track")
+        val other = ordinary.copy(sourceKey = "ongoing", isOngoing = true, isClearable = false)
+        val mediaTag = RemoteNotificationPoster.tagOf(bridge, media.sourceKey)
+        fun row(item: CapturedNotification) = manager.activeNotifications.firstOrNull {
+            it.tag == RemoteNotificationPoster.tagOf(bridge, item.sourceKey)
+        }
+        var now = start
+        val lifecycle = MirrorLifecycle(poster, QuietHoursPolicy(), now = { now })
+        try {
+            for (item in listOf(ordinary, other, media)) lifecycle.renderLocal(item, RenderPhase.INITIAL)
+            withTimeout(5_000) { while (row(media) == null || row(other) == null || row(ordinary) == null) delay(25) }
+            assertTrue(requireNotNull(row(other)).isOngoing)
+            assertNotNull(sessions.refreshArtwork(mediaTag, media, null))
+            assertEquals(2, poster.postedExpirations().count { it.client == bridge })
+            now = start + CALL_MEDIA_IDLE_MS
+            lifecycle.expireStaleMirrors()
+            withTimeout(5_000) { while (row(media) != null) delay(25) }
+            assertNull(sessions.refreshArtwork(mediaTag, media, null))
+            assertNotNull(row(other))
+            now = start + ONGOING_IDLE_MS
+            lifecycle.expireStaleMirrors()
+            withTimeout(5_000) { while (row(other) != null) delay(25) }
+            assertNotNull(row(ordinary))
+        } finally {
+            for (item in listOf(media, other, ordinary)) poster.clear(bridge, item.sourceKey)
             dir.deleteRecursively()
         }
     }
