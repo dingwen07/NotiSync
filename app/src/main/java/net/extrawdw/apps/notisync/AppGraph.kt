@@ -276,8 +276,6 @@ class AppGraph(private val app: Application) {
         private set
     lateinit var transport: BrokerClient
         private set
-    lateinit var poster: RemoteNotificationPoster
-        private set
 
     /** Plays the incoming-call ringtone + vibration for ringing call mirrors (which are posted silent). */
     var callRinger: CallRinger? = null
@@ -514,7 +512,7 @@ class AppGraph(private val app: Application) {
             }
         }
         mediaSessions = media
-        poster = RemoteNotificationPoster(
+        val poster = RemoteNotificationPoster(
             app, assetCache, resolver,
             deviceNameOf = { id -> if (id == identity.clientId) settings.deviceName.value else trust.displayName(id) },
             shareIphoneAppChannels = { settings.shareIphoneAppChannels.value },
@@ -860,8 +858,9 @@ class AppGraph(private val app: Application) {
             captureToMesh = { notif -> mirror.captureLocal(notif) },
             sendQuietToMesh = { notif -> mirror.sendNotificationViaDataSync(notif) },
             quietHours = quietHours,
-            renderer = poster,
-            dismissMesh = { cid, key -> mirror.dismissLocal(cid, key) },
+            renderLocal = mirror.lifecycle::renderLocal,
+            clearLocal = mirror.lifecycle::clearLocal,
+            dismissMesh = mirror::sourceRemoved,
         )
         // Turning the iPhone-media switch OFF tears the now-playing card down live (local + mesh), like the
         // ringer master switch above — not just for future sessions.

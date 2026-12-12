@@ -1129,6 +1129,7 @@ private fun ForwardingCard(
     if (showQuietHours) QuietHoursOverrideDialog(
         title = stringResource(R.string.quiet_hours_title),
         override = quietHours,
+        hint = stringResource(R.string.quiet_hours_iphone_override_hint),
         onSave = onQuietHours,
         onDismiss = { showQuietHours = false },
     )

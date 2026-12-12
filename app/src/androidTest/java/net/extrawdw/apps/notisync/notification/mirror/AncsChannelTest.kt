@@ -22,8 +22,14 @@ import net.extrawdw.apps.notisync.appicon.AppStoreIconProvider
 import net.extrawdw.apps.notisync.appicon.IconFetchResult
 import net.extrawdw.apps.notisync.appicon.IconResolver
 import net.extrawdw.apps.notisync.assets.AssetCache
+import net.extrawdw.apps.notisync.data.MessageStore
+import net.extrawdw.apps.notisync.data.QuietDeliveryBehavior
+import net.extrawdw.apps.notisync.domain.MirrorLifecycle
+import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.notisync.peer.channel.InboundMessage
 import net.extrawdw.notisync.protocol.CallType
+import net.extrawdw.notisync.protocol.MessageType
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.MirrorImportance
@@ -86,7 +92,7 @@ class AncsChannelTest {
                 iosBundleId = phone.packageName, quietDelivery = true, postTime = System.currentTimeMillis(),
             )
             val tag = RemoteNotificationPoster.tagOf(capture.sourceClientId, capture.sourceKey)
-            poster.render(capture, silent = true)
+            MirrorLifecycle(poster, QuietHoursPolicy()).renderLocal(capture, RenderPhase.INITIAL)
 
             withTimeout(5_000) {
                 var upgraded: Notification?
@@ -156,6 +162,86 @@ class AncsChannelTest {
             assertEquals(Notification.GROUP_ALERT_SUMMARY, quietPost.groupAlertBehavior)
             assertEquals(anchor, post(quiet, RenderPhase.ENRICH, silent = true).fullScreenIntent)
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun artworkAfterSystemRemovalDoesNotRestoreAnOrdinaryRow() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+        val capture = phone.copy(postTime = System.currentTimeMillis(), isClearable = false)
+        val tag = RemoteNotificationPoster.tagOf(bridge, capture.sourceKey)
+        fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }
+        try {
+            poster.render(capture, silent = true)
+            withTimeout(5_000) { while (row() == null) delay(25) }
+            assertTrue(!requireNotNull(row()).notification.isMirrorClearable())
+            manager.cancel(tag, tag.hashCode())
+            withTimeout(5_000) { while (row() != null) delay(25) }
+            poster.render(capture, silent = true, phase = RenderPhase.ENRICH)
+            poster.render(capture, silent = true, phase = RenderPhase.ICON_UPGRADE)
+            delay(250)
+            assertNull(row())
+        } finally {
+            poster.clear(bridge, capture.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun suppressedAnswerSurvivesReopeningTheLifecycleStore() {
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+        val policy = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+        val incoming = phone.copy(postTime = System.currentTimeMillis(), callType = CallType.INCOMING)
+        val answer = incoming.copy(callType = CallType.ONGOING, postTime = incoming.postTime + 1, quietDelivery = true)
+        val message = InboundMessage(bridge, true, MessageType.NOTIFICATION, ByteArray(0))
+        try {
+            MessageStore(context).use { store ->
+                assertNull(MirrorLifecycle(poster, policy, store).receive(answer, message))
+            }
+            // A new lifecycle has no in-memory revisions. The persisted answer must win over
+            // the original NORMAL-priority notification even after process recreation.
+            MessageStore(context).use { store ->
+                assertNull(MirrorLifecycle(poster, policy, store).receive(incoming, message))
+            }
+        } finally {
+            poster.clear(bridge, phone.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun delayedArtworkCannotRestoreClearedMedia() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val sessions = MirrorMediaSessions(context) { _, _, _, _, _, _ -> }
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets), mediaSessions = sessions)
+        val media = phone.copy(style = NotificationStyle.MEDIA, postTime = System.currentTimeMillis(), title = "Track")
+        val tag = RemoteNotificationPoster.tagOf(bridge, media.sourceKey)
+        fun posted() = manager.activeNotifications.any { it.tag == tag }
+        try {
+            poster.render(media)
+            withTimeout(5_000) { while (!posted()) delay(25) }
+            assertNotNull(sessions.refreshArtwork(tag, media, null))
+            poster.clear(bridge, media.sourceKey)
+            withTimeout(5_000) { while (posted()) delay(25) }
+            for (phase in listOf(RenderPhase.ENRICH, RenderPhase.ICON_UPGRADE)) {
+                poster.render(media, silent = true, phase = phase)
+                assertNull(sessions.refreshArtwork(tag, media, null))
+                assertTrue(!posted())
+            }
+        } finally {
+            poster.clear(bridge, media.sourceKey)
             dir.deleteRecursively()
         }
     }

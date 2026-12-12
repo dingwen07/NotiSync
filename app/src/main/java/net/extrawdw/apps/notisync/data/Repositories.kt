@@ -426,6 +426,8 @@ class AppConfigRepository internal constructor(
     private val scope: CoroutineScope,
     private val operationalState: OperationalApplicationState,
 ) {
+    // Read each snapshot inside the lock so a delayed coroutine cannot overwrite a newer edit.
+    private val writeMutex = Mutex()
     private val _configs = MutableStateFlow(loadConfigs())
     /** pkg -> the user's per-app config; an absent pkg means all-defaults ([PerAppConfig]). */
     val configs: StateFlow<Map<String, PerAppConfig>> = _configs
@@ -552,15 +554,19 @@ class AppConfigRepository internal constructor(
 
     private fun persistConfig(packageName: String) {
         scope.launch {
-            val config = checkNotNull(_configs.value[packageName])
-            operationalState.setAndroidAppConfig(packageName, ProtocolCodec.encodeToJson(config))
+            writeMutex.withLock {
+                val config = checkNotNull(_configs.value[packageName])
+                operationalState.setAndroidAppConfig(packageName, ProtocolCodec.encodeToJson(config))
+            }
         }
     }
 
     private fun persistSeenChannels(packageName: String) {
         scope.launch {
-            val channels = _seenChannels.value[packageName].orEmpty()
-            operationalState.setAndroidSeenChannels(packageName, ProtocolCodec.encodeToJson(channels))
+            writeMutex.withLock {
+                val channels = _seenChannels.value[packageName].orEmpty()
+                operationalState.setAndroidSeenChannels(packageName, ProtocolCodec.encodeToJson(channels))
+            }
         }
     }
 }

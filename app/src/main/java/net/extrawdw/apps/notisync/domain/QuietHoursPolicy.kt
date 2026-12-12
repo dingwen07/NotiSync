@@ -2,6 +2,7 @@ package net.extrawdw.apps.notisync.domain
 
 import net.extrawdw.apps.notisync.data.AppConfigRepository
 import net.extrawdw.apps.notisync.data.QuietDeliveryBehavior
+import net.extrawdw.apps.notisync.data.QuietHoursDirection
 import net.extrawdw.apps.notisync.data.QuietHoursOverride
 import net.extrawdw.apps.notisync.data.QuietHoursOverrideMode
 import net.extrawdw.apps.notisync.data.QuietHoursWindow
@@ -13,7 +14,7 @@ import net.extrawdw.notisync.protocol.OriginPlatform
 import net.extrawdw.notisync.protocol.Urgency
 import java.time.LocalDateTime
 
-/** The source stamps its schedule once. Each receiver applies its own display preference to that stamp. */
+/** The source stamps outgoing captures. Each receiver can additionally quiet its own presentation. */
 class QuietHoursPolicy(
     private val globalWindows: () -> List<QuietHoursWindow> = { emptyList() },
     private val ancsOverride: () -> QuietHoursOverride = { QuietHoursOverride() },
@@ -33,14 +34,31 @@ class QuietHoursPolicy(
             OriginPlatform.ANDROID_LOCAL -> appOverride(notif.packageName)
             OriginPlatform.IOS_ANCS -> ancsOverride()
         }
-        val windows = when (override?.mode) {
-            QuietHoursOverrideMode.OFF -> return notif
-            QuietHoursOverrideMode.CUSTOM -> override.windows
-            QuietHoursOverrideMode.INHERIT_GLOBAL, null -> globalWindows()
+        return when (override?.mode) {
+            QuietHoursOverrideMode.OFF -> notif
+            QuietHoursOverrideMode.CUSTOM -> applyWindows(
+                notif, override.windows, QuietHoursDirection.SENDING,
+                additional = if (override.includeGlobal) globalWindows() else emptyList(),
+            )
+            QuietHoursOverrideMode.INHERIT_GLOBAL, null -> applyWindows(notif, globalWindows(), QuietHoursDirection.SENDING)
         }
-        if (windows.isEmpty()) return notif
+    }
+
+    /** Only the local renderer sees this copy, including when an iPhone capture is also forwarded. */
+    internal fun atReceipt(notif: CapturedNotification): CapturedNotification =
+        applyWindows(notif, globalWindows(), QuietHoursDirection.RECEIVING)
+
+    private fun applyWindows(
+        notif: CapturedNotification,
+        windows: List<QuietHoursWindow>,
+        direction: QuietHoursDirection,
+        additional: List<QuietHoursWindow> = emptyList(),
+    ): CapturedNotification {
+        if (notif.quietDelivery || (windows.isEmpty() && additional.isEmpty())) return notif
         val at = localTime()
-        return if (windows.any { it.isActive(at) }) notif.copy(quietDelivery = true) else notif
+        fun matches(window: QuietHoursWindow) =
+            (window.direction == direction || window.direction == QuietHoursDirection.BOTH) && window.isActive(at)
+        return if (windows.any(::matches) || additional.any(::matches)) notif.copy(quietDelivery = true) else notif
     }
 
     /** Live call updates historically skip iOS. A quiet answer has a background Inbox representation. */
@@ -75,19 +93,8 @@ class QuietHoursPolicy(
         }
     }
 
-    /** An accepted capture enters the render path only if the receiver permits its presentation. */
-    internal inline fun ifDisplayed(
-        notif: CapturedNotification,
-        renderer: MirrorRenderer,
-        display: (quiet: Boolean) -> Unit,
-    ) {
-        if (notif.quietDelivery && behavior() == QuietDeliveryBehavior.SUPPRESS) {
-            // A quiet answer must still stop an existing ringer for the same source and key.
-            if (notif.isAnsweredCall()) renderer.clear(notif.sourceClientId, notif.sourceKey, ringingOnly = true)
-        } else {
-            display(notif.quietDelivery)
-        }
-    }
+    internal fun suppresses(local: CapturedNotification): Boolean =
+        local.quietDelivery && behavior() == QuietDeliveryBehavior.SUPPRESS
 }
 
 private const val IOS_PLATFORM = "ios"

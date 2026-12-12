@@ -58,6 +58,7 @@ import net.extrawdw.apps.notisync.domain.RenderPhase
 import net.extrawdw.apps.notisync.domain.isFreshCall
 import net.extrawdw.apps.notisync.domain.isCallCapture
 import net.extrawdw.apps.notisync.domain.isRingingCall
+import net.extrawdw.apps.notisync.domain.isMediaPlaybackStyle
 import net.extrawdw.apps.notisync.screen.AndroidScreenMirrorActivity
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.Capability
@@ -382,11 +383,14 @@ object MirrorChannels {
     }
 }
 
+internal fun Notification.isMirrorClearable(): Boolean = extras.getBoolean(MirrorNotificationExtras.CLEARABLE, true)
+
 private object MirrorNotificationExtras {
     const val CALL_SCREEN = "net.extrawdw.apps.notisync.mirror.CALL_SCREEN"
     const val BASE_CHANNEL = "net.extrawdw.apps.notisync.mirror.BASE_CHANNEL"
     const val SOURCE_CLIENT = "net.extrawdw.apps.notisync.mirror.SOURCE_CLIENT"
     const val SOURCE_KEY = "net.extrawdw.apps.notisync.mirror.SOURCE_KEY"
+    const val CLEARABLE = "net.extrawdw.apps.notisync.mirror.CLEARABLE"
     const val GROUP_KEY = "net.extrawdw.apps.notisync.mirror.GROUP_KEY"
     const val GROUP_TITLE = "net.extrawdw.apps.notisync.mirror.GROUP_TITLE"
     const val PACKAGE = "net.extrawdw.apps.notisync.mirror.PACKAGE"
@@ -447,28 +451,25 @@ class RemoteNotificationPoster(
             // (time-until-enriched), so it MUST be segmented by phase; cross-device clock skew makes it a
             // distribution signal, not an exact per-event value.
             span.metric("latency_ms", (System.currentTimeMillis() - notif.postTime).coerceAtLeast(0))
-            // Call rows are check-then-post: a refresh reads the active row before reposting it. Serialize every
-            // call render with [clear] so a delayed refresh cannot overwrite a newer post or answer.
-            if (notif.isCallCapture()) synchronized(this@RemoteNotificationPoster) { renderCall(notif, silent, phase, span) }
-            else renderGranted(notif, silent || notif.quietDelivery, span)
+            val artwork = phase == RenderPhase.ENRICH || phase == RenderPhase.ICON_UPGRADE
+            val ringingUpdate = notif.isRingingCall() && (artwork || phase == RenderPhase.UPDATE)
+            // The OS can remove a row independently (swipe, timeout or channel changes). Check before
+            // touching shortcuts, PendingIntents, the call screen or media sessions, even for plain rows.
+            val active = if (artwork || ringingUpdate) {
+                val tag = if (notif.isGroupSummary) summaryTagOf(receiverGroupKey(notif))
+                    else tagOf(notif.sourceClientId, notif.sourceKey)
+                activeNotification(tag, tag.hashCode())?.notification
+            } else null
+            if (artwork && (active?.`when` != notif.postTime ||
+                    active.extras.getString(MirrorNotificationExtras.SOURCE_KEY) != notif.sourceKey)) return@perfTrace
+            val keepScreen = ringingUpdate && active?.isRingingMirror() == true &&
+                active.extras.getBoolean(MirrorNotificationExtras.CALL_SCREEN)
+            renderGranted(
+                notif, silent || notif.quietDelivery || artwork || ringingUpdate, span,
+                keepCallScreen = keepScreen,
+                mediaRefresh = artwork && notif.isMediaPlaybackStyle(),
+            )
         }
-    }
-
-    private fun renderCall(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, span: PerfSpan) {
-        if (notif.isRingingCall() && phase in RINGING_REFRESH_PHASES) {
-            refreshRingingCall(notif, phase, span)
-        } else {
-            renderGranted(notif, silent || notif.quietDelivery, span)
-        }
-    }
-
-    /** Artwork belongs to one posted version. A source update can also be the first visible row. */
-    private fun refreshRingingCall(notif: CapturedNotification, phase: RenderPhase, span: PerfSpan) {
-        val tag = tagOf(notif.sourceClientId, notif.sourceKey)
-        val ringing = activeNotification(tag, tag.hashCode())?.notification?.takeIf { it.isRingingMirror() }
-        if (phase != RenderPhase.UPDATE && ringing?.`when` != notif.postTime) return
-        val keepCallScreen = ringing?.extras?.getBoolean(MirrorNotificationExtras.CALL_SCREEN) == true
-        renderGranted(notif, silent = true, span = span, keepCallScreen = keepCallScreen)
     }
 
     // Only ringing mirrors receive this timeout. It also identifies rows posted before a process restart.
@@ -480,6 +481,7 @@ class RemoteNotificationPoster(
         silent: Boolean,
         span: PerfSpan,
         keepCallScreen: Boolean = false,
+        mediaRefresh: Boolean = false,
     ) {
         // Prefer the originating device's name (e.g. the bridged iPhone) over this sender's own name, so an
         // iOS mirror reads "WhatsApp (Dingwen's iPhone)", not the Android bridge phone's name.
@@ -585,7 +587,7 @@ class RemoteNotificationPoster(
             // call stays ongoing (sticky, live). A MEDIA mirror is also NOT ongoing so it can be dismissed from
             // THIS device — no foreground service holds it here (unlike the source), and it re-appears on the
             // next real playback update if the source is still going.
-            .setOngoing(notif.isOngoing && !ringingCall && !isMediaStyle(notif))
+            .setOngoing(notif.isOngoing && !ringingCall && !notif.isMediaPlaybackStyle())
             .setWhen(notif.postTime)
             .setShowWhen(true)
             .setPriority(toPriority(notif.importance))
@@ -611,7 +613,7 @@ class RemoteNotificationPoster(
         val promotedStyleEligible = nativeLiveProgress != null || notif.style == NotificationStyle.DEFAULT ||
             notif.style == NotificationStyle.BIG_TEXT || notif.style == NotificationStyle.CALL
         if (liveUpdate?.requestPromotedOngoing == true && notif.isOngoing && !ringingCall &&
-            !isMediaStyle(notif) && !notif.isColorized && promotedStyleEligible
+            !notif.isMediaPlaybackStyle() && !notif.isColorized && promotedStyleEligible
         ) {
             builder.setRequestPromotedOngoing(true)
         }
@@ -758,7 +760,12 @@ class RemoteNotificationPoster(
                 // ("Dingwen's iPhone") instead of claiming playback on this phone's audio route.
                 val albumArt = notif.largeIcon?.let { cachedBitmap(it.assetHash) }
                 val sourceDeviceName = notif.originDeviceName ?: deviceNameOf(notif.sourceClientId)
-                mediaSessions?.apply(tag, notif, albumArt, sourceDeviceName)?.let { token ->
+                val sessionToken = if (mediaRefresh && mediaSessions != null) {
+                    mediaSessions.refreshArtwork(tag, notif, albumArt) ?: return
+                } else {
+                    mediaSessions?.apply(tag, notif, albumArt, sourceDeviceName)
+                }
+                sessionToken?.let { token ->
                     val media = Notification.MediaStyle().setMediaSession(token)
                     // The source's compact-view selection is in raw source-action index space; map each to its
                     // position in the exported action row (the order applyActions added them), dropping any not
@@ -863,12 +870,15 @@ class RemoteNotificationPoster(
                     false
                 },
             )
-        if (!post()) {
-            platformMediaStyle = null
-            builder.setStyle(null)
-            if (notif.style == NotificationStyle.CALL) applyActions(builder, notif, tag, originLabel)
-            post()
+        fun postWithFallback() {
+            if (!post()) {
+                platformMediaStyle = null
+                builder.setStyle(null)
+                if (notif.style == NotificationStyle.CALL) applyActions(builder, notif, tag, originLabel)
+                post()
+            }
         }
+        postWithFallback()
         span.metric("notify_ms", (System.nanoTime() - notifyStartNanos) / 1_000_000)
         // NotificationManagerService caches a valid long-lived conversation shortcut synchronously while
         // notify() is posting it, specifically so the publisher can immediately remove its dynamic state.
@@ -911,8 +921,6 @@ class RemoteNotificationPoster(
             silent = true,
         )
         span.metric("group_summary_ms", (System.nanoTime() - summaryStartNanos) / 1_000_000)
-
-        maybeUpgradeIcon(notif)
     }
 
     private fun mirrorExtras(
@@ -925,6 +933,7 @@ class RemoteNotificationPoster(
             putString(MirrorNotificationExtras.BASE_CHANNEL, baseChannelId)
             putString(MirrorNotificationExtras.SOURCE_CLIENT, notif.sourceClientId.value)
             putString(MirrorNotificationExtras.SOURCE_KEY, notif.sourceKey)
+            putBoolean(MirrorNotificationExtras.CLEARABLE, notif.isClearable)
             putString(MirrorNotificationExtras.GROUP_KEY, receiverGroupKey)
             putString(MirrorNotificationExtras.GROUP_TITLE, receiverGroupTitle)
             putString(MirrorNotificationExtras.PACKAGE, notif.packageName)
@@ -1176,18 +1185,18 @@ class RemoteNotificationPoster(
      * "render now, re-render when the graphic arrives" pattern the asset layer uses. The in-flight guard +
      * `ensureCached`'s newly-available result make the re-render fire at most once per app.
      */
-    private fun maybeUpgradeIcon(notif: CapturedNotification) {
+    override fun requestIconUpgrade(notif: CapturedNotification, onReady: () -> Unit) {
         val provider = appStoreIcons ?: return
         val scope = scope ?: return
         val bundleId = notif.iosBundleId ?: return
-        if (notif.largeIcon != null) return            // a mirrored original is already the best icon
+        if (notif.isGroupSummary || notif.largeIcon != null) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED) return
         if (iconResolver.shippedCovers(bundleId)) return // shipped icon already preferred
         if (!iconUpgradesInFlight.add(bundleId)) return  // a fetch for this app is already running
         scope.launch {
             try {
-                if (provider.ensureCached(bundleId)) {
-                    render(notif, silent = true, phase = RenderPhase.ICON_UPGRADE)
-                }
+                if (provider.ensureCached(bundleId)) onReady()
             } finally {
                 iconUpgradesInFlight.remove(bundleId)
             }
@@ -1238,7 +1247,6 @@ class RemoteNotificationPoster(
         return out
     }
 
-    @Synchronized
     override fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean) {
         val tag = tagOf(sourceClientId, sourceKey)
         // The ringer or call screen can outlive the notification row.
@@ -1352,11 +1360,6 @@ class RemoteNotificationPoster(
     private fun canUseFullScreenIntent(): Boolean = runCatching {
         context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() == true
     }.getOrDefault(true)
-
-    /** A MEDIA (or decorated-media) mirror — rendered as a real media-controls card via [MirrorMediaSessions],
-     *  and kept NOT-ongoing so the user can dismiss it from this device (nothing pins it here). */
-    private fun isMediaStyle(notif: CapturedNotification): Boolean =
-        notif.style == NotificationStyle.MEDIA || notif.style == NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW
 
     private fun virtualDisplayNotificationEligible(notif: CapturedNotification): Boolean {
         val graph = (context.applicationContext as? NotiSyncApp)?.graphIfReady ?: return false
@@ -1500,7 +1503,6 @@ class RemoteNotificationPoster(
     }
 
     companion object {
-        private val RINGING_REFRESH_PHASES = setOf(RenderPhase.UPDATE, RenderPhase.ENRICH, RenderPhase.ICON_UPGRADE)
         private const val ORPHAN_SOURCE_SUMMARY_CLEANUP_MS = 5_000L
 
         /** Auto-clear window for a ringing incoming-call mirror — a backstop against a stuck phantom call if the
@@ -1577,17 +1579,9 @@ class DismissReceiver : BroadcastReceiver() {
                 if (groupKey != null) {
                     dismissGroup(context, engine, groupKey)
                 } else {
-                    val sourceClient = intent.getStringExtra(EXTRA_SOURCE_CLIENT) ?: return@launch
-                    val sourceKey = intent.getStringExtra(EXTRA_SOURCE_KEY) ?: return@launch
-                    // Swiping the mirror away stops its ring / releases its media session at once.
-                    val swipedTag = RemoteNotificationPoster.tagOf(ClientId(sourceClient), sourceKey)
-                    graph.callRinger?.stop(swipedTag)
-                    graph.mediaSessions?.release(swipedTag)
-                    // A non-clearable (ongoing) source: local swipe removes the local copy only — no mesh
-                    // DISMISSAL, no origin cancel (see MirrorEngine.dismissLocal). Defaults clearable so
-                    // mirrors posted before this extra existed still sync.
+                    if (directSourceClient == null || directSourceKey == null) return@launch
                     val clearable = intent.getBooleanExtra(EXTRA_CLEARABLE, true)
-                    engine.dismissLocal(ClientId(sourceClient), sourceKey, syncToMesh = clearable)
+                    engine.dismissLocal(ClientId(directSourceClient), directSourceKey, syncToMesh = clearable)
                 }
             } finally {
                 pending.finish()
@@ -1598,9 +1592,6 @@ class DismissReceiver : BroadcastReceiver() {
     private suspend fun dismissGroup(context: Context, engine: MirrorEngine, groupKey: String) {
         val mgr = context.getSystemService(NotificationManager::class.java)
         val compat = NotificationManagerCompat.from(context)
-        val dismissGraph = (context.applicationContext as? NotiSyncApp)?.graphIfReady
-        val ringer = dismissGraph?.callRinger
-        val mediaSessions = dismissGraph?.mediaSessions
         val children = runCatching {
             mgr.activeNotifications.filter { sbn ->
                 sbn.packageName == context.packageName &&
@@ -1615,13 +1606,7 @@ class DismissReceiver : BroadcastReceiver() {
                     ?: return@forEach
             val sourceKey = child.notification.extras.getString(MirrorNotificationExtras.SOURCE_KEY)
                 ?: return@forEach
-            IncomingCallActivity.requestFinish(context, sourceClient, sourceKey)
-            val clientId = ClientId(sourceClient)
-            engine.dismissLocal(clientId, sourceKey)
-            val tag = RemoteNotificationPoster.tagOf(clientId, sourceKey)
-            ringer?.stop(tag)
-            mediaSessions?.release(tag)
-            compat.cancel(tag, tag.hashCode())
+            engine.dismissLocal(ClientId(sourceClient), sourceKey, syncToMesh = child.notification.isMirrorClearable())
         }
         val summaryTag = RemoteNotificationPoster.summaryTagOf(groupKey)
         compat.cancel(summaryTag, summaryTag.hashCode())

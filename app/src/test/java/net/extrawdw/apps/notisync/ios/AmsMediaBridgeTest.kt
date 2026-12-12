@@ -34,7 +34,7 @@ class AmsMediaBridgeTest {
             clearLocal = { _, _ -> },
             captureToMesh = { posts.add(it); 1 },
             sendQuietToMesh = { updates.add(it); 1 },
-            dismissMesh = { _, _ -> },
+            dismissMesh = {},
             now = { testScheduler.currentTime },
         )
 

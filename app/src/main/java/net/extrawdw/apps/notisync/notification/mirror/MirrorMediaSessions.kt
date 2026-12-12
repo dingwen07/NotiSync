@@ -99,6 +99,14 @@ class MirrorMediaSessions(
             entry.session.sessionToken
         }
 
+    /** Delayed artwork can update only the session that requested it, never restart playback after a clear. */
+    fun refreshArtwork(tag: String, notif: CapturedNotification, albumArt: Bitmap?): MediaSession.Token? =
+        onMain {
+            val entry = sessions[tag]?.takeIf { it.lastRemotePostTime == notif.postTime } ?: return@onMain null
+            entry.session.setMetadata(metadataFor(notif, albumArt))
+            entry.session.sessionToken
+        }
+
     /** Deactivate and release the session for [tag], clearing its system media card. */
     fun release(tag: String) {
         main.post {

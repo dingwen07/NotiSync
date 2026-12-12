@@ -40,6 +40,7 @@ import net.extrawdw.apps.notisync.analytics.perfSpan
 import net.extrawdw.apps.notisync.data.PerAppConfig
 import net.extrawdw.apps.notisync.domain.OriginalActionPerformer
 import net.extrawdw.apps.notisync.domain.OriginalCanceler
+import net.extrawdw.apps.notisync.domain.isMediaPlaybackStyle
 import net.extrawdw.notisync.protocol.ActionEvent
 import net.extrawdw.notisync.protocol.ActionKind
 import net.extrawdw.notisync.protocol.CallType
@@ -560,7 +561,6 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         }
         val graph = app.graphIfReady ?: return
         val eng = graph.mirrorEngine ?: return
-        val clientId = graph.clientId ?: return
         // Debounce: apps that update by cancel+repost re-post within the window, which cancels this
         // (see onNotificationPosted). Only a genuine removal commits the dismissal + clears the dedup
         // signature, so cancel+repost of identical content neither flickers nor leaves a stale mirror.
@@ -578,7 +578,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             // Guard only the send, not the debounce delay above (which must stay cancellable so a
             // cancel+repost aborts cleanly): a re-attestation in cooldown throws, and this bare launch
             // would otherwise surface it as an uncaught exception that crashes the scope.
-            runCatching { eng.dismissLocal(clientId, sbn.key) }
+            runCatching { eng.sourceRemoved(sbn.key) }
         }
         pendingDismissals.put(sbn.key, job)?.cancel()
     }
@@ -805,8 +805,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
     private fun dismissAfterContentTap(key: String) {
         val graph = app.graphIfReady ?: return
         val eng = graph.mirrorEngine ?: return
-        val clientId = graph.clientId ?: return
-        graph.scope.launch { runCatching { eng.dismissLocal(clientId, key) } }
+        graph.scope.launch { runCatching { eng.sourceRemoved(key) } }
         runCatching { cancelNotification(key) }
     }
 
@@ -1151,9 +1150,6 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
 
     private data class PendingGroupKey(val packageName: String, val groupKey: String)
 }
-
-internal fun CapturedNotification.isMediaPlaybackStyle(): Boolean =
-    style == NotificationStyle.MEDIA || style == NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW
 
 internal fun shouldUseUpdatePath(sourceIsOngoing: Boolean, isMediaPlayback: Boolean, firstSeen: Boolean): Boolean =
     !firstSeen && (sourceIsOngoing || isMediaPlayback)

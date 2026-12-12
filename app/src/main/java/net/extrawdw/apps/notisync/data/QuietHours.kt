@@ -4,12 +4,17 @@ import kotlinx.serialization.Serializable
 import java.time.LocalDateTime
 
 @Serializable
+enum class QuietHoursDirection { SENDING, RECEIVING, BOTH }
+
+@Serializable
 data class QuietHoursWindow(
     val startMinute: Int = 0,
     /** Midnight at the end of the selected day is minute 1440. */
     val endMinute: Int = 7 * 60,
     /** ISO weekdays on which this window starts. */
     val weekdays: Set<Int> = (1..7).toSet(),
+    // New windows and older schedules without a direction default to sending only.
+    val direction: QuietHoursDirection = QuietHoursDirection.SENDING,
 ) {
     val crossesMidnight: Boolean get() = endMinute < startMinute
 
@@ -36,6 +41,8 @@ enum class QuietHoursOverrideMode { INHERIT_GLOBAL, OFF, CUSTOM }
 data class QuietHoursOverride(
     val mode: QuietHoursOverrideMode = QuietHoursOverrideMode.INHERIT_GLOBAL,
     val windows: List<QuietHoursWindow> = emptyList(),
+    /** In Custom mode, also match the current global sending windows. */
+    val includeGlobal: Boolean = false,
 )
 
 @Serializable

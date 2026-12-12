@@ -35,26 +35,6 @@ import net.extrawdw.notisync.protocol.PrivateAssetRef
 import net.extrawdw.notisync.protocol.ProtocolCodec
 import net.extrawdw.notisync.protocol.Urgency
 
-/** Renders / clears mirrored notifications. Implemented by the notification layer. */
-/** Which render in a mirror's lifecycle this is — the segmentation axis for `mirror_render` latency: an
- *  ENRICH re-render (after an asset arrives) or ICON_UPGRADE has a very different `latency_ms` than the
- *  INITIAL post, so averaging them together would be meaningless. */
-enum class RenderPhase { INITIAL, UPDATE, ENRICH, REPLAY, ICON_UPGRADE }
-
-interface MirrorRenderer {
-    /**
-     * Post or update the mirror for [notif]. [silent] and [CapturedNotification.quietDelivery]
-     * suppress new alerts. A silent live update or artwork refresh can preserve an active call screen.
-     * [phase] distinguishes these refreshes from a replay and labels the render for instrumentation.
-     */
-    fun render(
-        notif: CapturedNotification,
-        silent: Boolean = false,
-        phase: RenderPhase = RenderPhase.INITIAL,
-    )
-    fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean = false)
-}
-
 /** Cancels a local original notification (provider side) when a remote dismissal arrives. */
 fun interface OriginalCanceler {
     fun cancel(sourceKey: String)
@@ -67,30 +47,6 @@ fun interface OriginalCanceler {
  */
 fun interface OriginalActionPerformer {
     fun perform(event: ActionEvent)
-}
-
-/**
- * Maps a rendered mirror back to the relay message that delivered it, so a *local* dismissal can tell
- * the broker to drop that message — otherwise the still-queued copy is redelivered later and the
- * dismissed notification reappears. Persisted by the data layer (survives a restart); a no-op when the
- * engine runs without one (tests, provider-only devices).
- */
-interface MirrorAckIndex {
-    /** Remember that [messageId] delivered the mirror for ([sourceClientId], [sourceKey]). */
-    fun recordMirror(sourceClientId: ClientId, sourceKey: String, messageId: String)
-
-    /** The mirror for ([sourceClientId], [sourceKey]) was dismissed — queue its message for relay-ack. */
-    fun onDismissed(sourceClientId: ClientId, sourceKey: String)
-}
-
-enum class MirrorPostDecision { FIRST, NEWER, STALE }
-
-/** Durable last-writer-wins state shared by live delivery and relay reconciliation. */
-interface MirrorLifecycleStore {
-    fun acceptPost(sourceClientId: ClientId, sourceKey: String, postTime: Long): MirrorPostDecision
-
-    /** Record a dismissal and return whether it is new enough to clear the current mirror. */
-    fun recordDismissal(sourceClientId: ClientId, sourceKey: String, dismissedAt: Long): Boolean
 }
 
 /** The outcome of resolving a batch of private-asset refs on the consumer side. */
@@ -125,7 +81,7 @@ interface AssetResolver {
  */
 class MirrorEngine(
     private val channel: SecureChannel,
-    private val renderer: MirrorRenderer,
+    renderer: MirrorRenderer,
     private val activityLog: ActivityLog,
     private val activityText: ActivityText,
     private val scope: CoroutineScope,
@@ -136,9 +92,9 @@ class MirrorEngine(
     /** Resolves an authenticated sender id to a display name for activity rows; defaults to its short id. */
     private val peerNameResolver: (ClientId) -> String = { it.shortForm() },
     /** Records mirror→message mappings and queues a relay-ack on local dismissal; null disables both. */
-    private val ackIndex: MirrorAckIndex? = null,
+    ackIndex: MirrorAckIndex? = null,
     /** Restart-surviving post watermark + dismissal tombstone store. */
-    private val lifecycleStore: MirrorLifecycleStore? = null,
+    lifecycleStore: MirrorLifecycleStore? = null,
     /** Peer notification-suppression filters: consulted when forwarding a capture (drop a peer that asked not
      *  to receive it) and updated by an inbound `FILTER` ([onFilterSync]). Null skips remote filters. */
     private val notificationFilters: NotificationFilterStore? = null,
@@ -170,10 +126,10 @@ class MirrorEngine(
     var iosOriginActionPerformer: OriginalActionPerformer? = null
 
     /** Notifications awaiting a repaired asset, keyed by the missing assetHash (bounded LRU). */
-    private val pendingAssetRenders: MutableMap<String, CapturedNotification> =
+    private val pendingAssetRenders: MutableMap<String, MirrorLifecycle.Post> =
         java.util.Collections.synchronizedMap(
-            object : java.util.LinkedHashMap<String, CapturedNotification>(64, 0.75f, true) {
-                override fun removeEldestEntry(eldest: Map.Entry<String, CapturedNotification>): Boolean =
+            object : java.util.LinkedHashMap<String, MirrorLifecycle.Post>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: Map.Entry<String, MirrorLifecycle.Post>): Boolean =
                     size > 128
             }
         )
@@ -192,54 +148,7 @@ class MirrorEngine(
             }
         )
 
-    /**
-     * Highest postTime applied per ([ClientId], sourceKey) — the single last-writer-wins watermark shared by
-     * both [onNotification] and [onNotificationSync]. Those paths ride different transport priorities
-     * (HIGH vs NORMAL) and can reorder in flight, and the broker also relays a stale store-and-forward backlog
-     * without coalescing — an older post must never overwrite (or re-alert for) a newer state already shown.
-     * The Android graph supplies [lifecycleStore], so production state survives restart. This bounded map is
-     * only the fallback for lightweight/test constructions that omit the durable store.
-     */
-    private val lastAppliedPostTime: MutableMap<String, Long> =
-        java.util.Collections.synchronizedMap(
-            object : java.util.LinkedHashMap<String, Long>(64, 0.75f, true) {
-                override fun removeEldestEntry(eldest: Map.Entry<String, Long>): Boolean = size > 256
-            }
-        )
-
-    /** Outcome of the watermark check-and-advance in [acceptPostTime]. */
-    private enum class PostTimeAccept { FIRST, NEWER, STALE }
-
-    /** Atomically compare [postTime] against the lifecycle watermark for this notification key and advance it when
-     *  newer. FIRST = nothing was ever applied for this key (this process); STALE = strictly BEHIND the
-     *  watermark. An EQUAL postTime is accepted (as NEWER): the ANCS bridge re-sends a modified iPhone
-     *  notification with its unchanged Date, and an old-version source can emit an update that ties its
-     *  original post to the millisecond — both must still apply (idempotent at worst), while true reorderings
-     *  are strictly older thanks to the capture side's strictly-increasing update postTimes. */
-    private fun acceptPostTime(
-        sourceClientId: ClientId,
-        sourceKey: String,
-        postTime: Long,
-    ): PostTimeAccept {
-        lifecycleStore?.let { store ->
-            return when (store.acceptPost(sourceClientId, sourceKey, postTime)) {
-                MirrorPostDecision.FIRST -> PostTimeAccept.FIRST
-                MirrorPostDecision.NEWER -> PostTimeAccept.NEWER
-                MirrorPostDecision.STALE -> PostTimeAccept.STALE
-            }
-        }
-        val key = titleKey(sourceClientId, sourceKey)
-        return synchronized(lastAppliedPostTime) {
-            val last = lastAppliedPostTime[key]
-            when {
-                last != null && postTime < last -> PostTimeAccept.STALE
-                else -> {
-                    if (last == null || postTime > last) lastAppliedPostTime[key] = postTime
-                    if (last == null) PostTimeAccept.FIRST else PostTimeAccept.NEWER
-                }
-            }
-        }
-    }
+    internal val lifecycle = MirrorLifecycle(renderer, quietHours, lifecycleStore, ackIndex, now)
 
     /** Register inbound handlers. Call during graph construction, before the channel starts delivering. */
     fun register() {
@@ -396,26 +305,22 @@ class MirrorEngine(
         return sent
     }
 
+    /** A swipe always clears local surfaces. For ongoing sources it stops there. */
     suspend fun dismissLocal(sourceClientId: ClientId, sourceKey: String, syncToMesh: Boolean = true) {
-        // Drop the still-queued relay copy of the notification we're dismissing (no-op for our own
-        // captures, which were never received). Done first so the ack is queued even if the DISMISSAL
-        // broadcast below fails — the queue is local and drained by the relay worker. Runs even when we do
-        // NOT sync to the mesh, so a swiped mirror doesn't immediately re-post from a still-queued copy.
-        ackIndex?.onDismissed(sourceClientId, sourceKey)
-        val dismissedAt = now()
-        lifecycleStore?.recordDismissal(sourceClientId, sourceKey, dismissedAt)
-        // A non-clearable source (an ongoing notification) can't be cleared on its origin, and its mirrors on
-        // OTHER peers should stay put — so a local swipe of such a mirror is local-only: no mesh DISMISSAL and
-        // no origin cancel. The relay-ack above already made the local swipe stick.
+        val event = lifecycle.dismissLocal(sourceClientId, sourceKey)
         if (!syncToMesh) return
-        // No local-suppression set here: echoes from our own cancelNotification() (issued on a remote
-        // dismissal) carry REASON_LISTENER_CANCEL and are filtered out by the listener's reason
-        // allowlist. A permanent suppression set would wrongly block re-dismissals of reused keys.
-        val event = DismissEvent(sourceClientId, sourceKey, dismissedAt)
-        // Best-effort broadcast: on a broker failure (socket timeout, attestation cooldown) peers simply
-        // keep their mirror — a swipe must never throw. The local-first work around the send still runs
-        // either way: the relay ack above is already queued, and the ANCS origin-clear below is local BLE,
-        // independent of broker reachability.
+        if (sourceClientId == channel.clientId) iosOriginCanceler?.cancel(sourceKey)
+        broadcastDismissal(event)
+    }
+
+    /** An original disappeared on this Android device or its paired iPhone. It has already been
+     * removed, so never echo this back through an origin canceler or acknowledge it as a received row. */
+    suspend fun sourceRemoved(sourceKey: String) {
+        broadcastDismissal(DismissEvent(channel.clientId, sourceKey, now()))
+    }
+
+    private suspend fun broadcastDismissal(event: DismissEvent) {
+        // Best effort. The local dismissal is complete even if the broker is unreachable.
         val n = runCatching {
             channel.send(
                 MessageType.DISMISSAL,
@@ -426,13 +331,10 @@ class MirrorEngine(
         }.getOrDefault(0)
         if (n > 0) activityLog.add(
             ActivityEvent.Kind.DISMISSED,
-            dismissedTitle(sourceClientId, sourceKey),
+            dismissedTitle(event.sourceClientId, event.sourceKey),
             activityText.syncedToDevices(n),
             now()
         )
-        // A bridged iOS notification isn't removed from the iPhone when its mirror is swiped here — propagate
-        // the dismissal back over ANCS so it clears on the source device too (no-op for non-ANCS keys).
-        iosOriginCanceler?.cancel(sourceKey)
     }
 
     /**
@@ -551,45 +453,29 @@ class MirrorEngine(
         receiveNotification(notif, msg)
     }
 
-    private fun receiveNotification(notif: CapturedNotification, msg: InboundMessage) {
-        val accepted = acceptPostTime(notif.sourceClientId, notif.sourceKey, notif.postTime)
-        if (accepted == PostTimeAccept.STALE) return
-        quietHours.ifDisplayed(notif, renderer) { quiet ->
-            // Remember which relay message delivered this mirror, so a later local dismissal can ack it
-            // (drop the still-queued copy) instead of letting it be redelivered and reappear.
-            ackIndex?.recordMirror(notif.sourceClientId, notif.sourceKey, msg.messageId)
-            // A fresh ringing update can beat the original post. Treat it as the initial call
-            // so it can ring and open the call screen, unless replay requires silence.
-            val mustBeSilent = quiet || msg.forceSilent
-            val presentAsPost = !notif.silentUpdate ||
-                (!mustBeSilent && promoteQuietRenderToAlert(accepted == PostTimeAccept.FIRST, notif, now()))
-            val silent = mustBeSilent || !presentAsPost
-            val phase = when {
-                msg.forceSilent -> RenderPhase.REPLAY
-                presentAsPost -> RenderPhase.INITIAL
-                else -> RenderPhase.UPDATE
-            }
-            renderer.render(notif, silent, phase)
-            rememberTitle(notif)
-            if (presentAsPost && !notif.isGroupSummary) {
-                activityLog.add(
-                    ActivityEvent.Kind.RECEIVED,
-                    originTitle(notif),
-                    activityText.fromDevice(peerNameResolver(msg.senderId)),
-                    now(),
-                    deliveryMode = msg.deliveryMode.ifKnown(),
-                )
-            }
-            fetchGraphicsThenReRender(notif)
+    private fun receiveNotification(capture: CapturedNotification, msg: InboundMessage) {
+        val post = lifecycle.receive(capture, msg) ?: return
+        val notif = post.notification
+        rememberTitle(notif)
+        if (post.isInitial && !notif.isGroupSummary) {
+            activityLog.add(
+                ActivityEvent.Kind.RECEIVED,
+                originTitle(notif),
+                activityText.fromDevice(peerNameResolver(msg.senderId)),
+                now(),
+                deliveryMode = msg.deliveryMode.ifKnown(),
+            )
         }
+        fetchGraphicsThenReRender(post)
     }
 
     /**
-     * Fetch any missing private graphics for [notif] off the hot path, then re-post (same tag/id, silent) with
+     * Fetch any missing private graphics for [post] off the hot path, then re-post (same tag/id, silent) with
      * them attached — the notification is never blocked on asset transfer. Anything still missing is remembered
      * and repaired over an encrypted DATA_SYNC request to the sender.
      */
-    private fun fetchGraphicsThenReRender(notif: CapturedNotification) {
+    private fun fetchGraphicsThenReRender(post: MirrorLifecycle.Post) {
+        val notif = post.notification
         val refs = notif.privateRefs()
         val resolver = assetResolver
         if (resolver == null || refs.isEmpty()) return
@@ -604,9 +490,9 @@ class MirrorEngine(
                 val result = resolver.ensureLocal(refs)
                 // Silent: the notification was already posted; this only attaches the now-downloaded graphics,
                 // so it must refresh in place without a second alert.
-                if (result.newlyAvailable) renderer.render(notif, silent = true, phase = RenderPhase.ENRICH)
+                if (result.newlyAvailable) post.enrich()
                 if (result.stillMissing.isNotEmpty()) {
-                    result.stillMissing.forEach { pendingAssetRenders[it.assetHash] = notif }
+                    result.stillMissing.forEach { pendingAssetRenders[it.assetHash] = post }
                     sendAssetSync(
                         notif.sourceClientId,
                         AssetSync(
@@ -621,15 +507,12 @@ class MirrorEngine(
     private fun onDismissal(msg: InboundMessage) {
         if (!SendPolicy.mayAccept(msg.typ, null, msg.senderOwnDevice)) return
         val event = ProtocolCodec.decodeFromCbor<DismissEvent>(msg.body)
-        if (lifecycleStore?.recordDismissal(event.sourceClientId, event.sourceKey, event.dismissedAt) == false) {
-            return
+        if (!lifecycle.dismissRemote(event)) return
+        // Every peer clears its mirror. Only the origin owns the notification key in its local namespace.
+        if (event.sourceClientId == channel.clientId) {
+            originalCanceler?.cancel(event.sourceKey)
+            iosOriginCanceler?.cancel(event.sourceKey)
         }
-        renderer.clear(event.sourceClientId, event.sourceKey)
-        originalCanceler?.cancel(event.sourceKey)
-        // A peer dismissed this notification: cancel the local Android original (above) and, if it was bridged
-        // from an iPhone, clear it on that iPhone too — mirroring how an Android original is cancelled on a
-        // remote dismissal (no-op for non-ANCS keys).
-        iosOriginCanceler?.cancel(event.sourceKey)
         activityLog.add(
             ActivityEvent.Kind.DISMISSED,
             dismissedTitle(event.sourceClientId, event.sourceKey),
@@ -719,9 +602,7 @@ class MirrorEngine(
             if (resolver.ensureLocal(listOf(ref), AssetTrigger.REPAIR).newlyAvailable) {
                 // Silent: a repaired asset arriving for a notification that was already posted (render now,
                 // re-render when the graphic lands) — refresh it in place, don't re-alert.
-                pendingAssetRenders.remove(ref.assetHash)?.let {
-                    renderer.render(it, silent = true, phase = RenderPhase.ENRICH)
-                }
+                pendingAssetRenders.remove(ref.assetHash)?.enrich()
             }
         }
     }
@@ -771,6 +652,9 @@ class MirrorEngine(
     private fun titleKey(sourceClientId: ClientId, sourceKey: String): String =
         "${sourceClientId.value}|$sourceKey"
 }
+
+internal fun CapturedNotification.isMediaPlaybackStyle(): Boolean =
+    style == NotificationStyle.MEDIA || style == NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW
 
 internal fun CapturedNotification.isCallCapture(): Boolean =
     category == MirrorCategory.CALL || style == NotificationStyle.CALL || callType != null

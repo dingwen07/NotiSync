@@ -18,10 +18,8 @@ extension NotiSyncRuntime {
             let entries = await Task.detached(priority: .userInitiated) {
                 MirrorMapStore.entries(sourceClientId: sourceClientId, sourceKey: sourceKey)
             }.value
-            // #14 — a non-clearable (ongoing) source notification must not be cleared on the source by a
-            // local swipe: remove the local copy but skip the outbound DismissEvent.
-            let clearable = entries.allSatisfy { $0.isClearable ?? true }
-            let markedInbox = await removeMirrors(entries, sourceClientId: sourceClientId, sourceKey: sourceKey)
+            let inbox = await removeMirrors(entries, sourceClientId: sourceClientId, sourceKey: sourceKey)
+            let clearable = (inbox ?? InboxDismissal()).canSync(mirrorFlags: entries.map(\.isClearable))
             for entry in entries {
                 await queueAndFlushAck(messageId: entry.messageId)
             }
@@ -30,7 +28,7 @@ extension NotiSyncRuntime {
             // of resurrecting what the user just swiped (same guard a remote dismissal gets).
             await Task.detached(priority: .userInitiated) {
                 DismissalTombstoneStore.record(pair, dismissedAt: dismissedAt)
-                if !markedInbox {
+                if inbox == nil {
                     PendingDismissalStore.append(PendingDismissalItem(
                         sourceClientId: sourceClientId, sourceKey: sourceKey, dismissedAt: dismissedAt))
                 }
@@ -118,17 +116,17 @@ extension NotiSyncRuntime {
         let rows = fetched.filter { !$0.isDismissed }
         guard !rows.isEmpty else { return }
         // Distinct sources, newest first (the fetch is sorted) — a pair's first row is its latest arrival.
-        var seen = Set<DismissedSourcePair>()
+        var inbox: [DismissedSourcePair: InboxDismissal] = [:]
         var sources: [(pair: DismissedSourcePair, receivedAt: Date)] = []
         for row in rows {
             let pair = DismissedSourcePair(sourceClientId: row.sourceClientId, sourceKey: row.sourceKey)
-            if seen.insert(pair).inserted { sources.append((pair, row.receivedAt)) }
+            if inbox[pair] == nil { sources.append((pair, row.receivedAt)) }
+            inbox[pair, default: InboxDismissal()].include(postTime: row.postTime, isClearable: row.isClearable)
         }
 
         let dismissedAt = NotiSyncEngine.nowMillis()
-        // One mirror-map read for the whole pass; the per-pair entries decide clearability and which
-        // delivered mirrors to remove.
-        let entriesByPair = await Task.detached(priority: .userInitiated) { [seen] in
+        // Include the Inbox-only sources in the same pass as Notification Center mirrors.
+        let entriesByPair = await Task.detached(priority: .userInitiated) { [seen = Set(inbox.keys)] in
             Dictionary(grouping: MirrorMapStore.all().values) {
                 DismissedSourcePair(sourceClientId: $0.sourceClientId, sourceKey: $0.sourceKey)
             }.filter { seen.contains($0.key) }
@@ -159,7 +157,16 @@ extension NotiSyncRuntime {
         bumpInboxRevision()
         await flushPendingAcks()
 
-        let synced = await syncReadAllDismissals(sources: sources, entriesByPair: entriesByPair)
+        let cutoff = Date(timeIntervalSinceNow: -Self.readAllSyncWindow)
+        let pairs = sources.lazy
+            .filter { $0.receivedAt >= cutoff }
+            .filter { source in
+                let flags = (entriesByPair[source.pair] ?? []).map(\.isClearable)
+                return inbox[source.pair]?.canSync(mirrorFlags: flags) == true
+            }
+            .prefix(Self.readAllSyncMaxDismissals)
+            .map(\.pair)
+        let synced = await syncReadAllDismissals(Array(pairs))
         addActivity(.dismissed, .readAll, detail: .readAllCounts,
                     detailArg: String(synced), detailNum: rows.count)
         PerfMonitor.recordValueTrace(
@@ -170,20 +177,8 @@ extension NotiSyncRuntime {
 
     /// Seal + send the capped Read All sync set (newest-first, within the window, clearable only).
     /// Returns how many DismissEvents the broker accepted.
-    private func syncReadAllDismissals(
-        sources: [(pair: DismissedSourcePair, receivedAt: Date)],
-        entriesByPair: [DismissedSourcePair: [MirrorMapEntry]]
-    ) async -> Int {
-        guard let engine, let broker else { return 0 }
-        let cutoff = Date(timeIntervalSinceNow: -Self.readAllSyncWindow)
-        let pairs = Array(
-            sources.lazy
-                .filter { $0.receivedAt >= cutoff }
-                // #14 — an ongoing source notification must not be cleared on the source device.
-                .filter { source in (entriesByPair[source.pair] ?? []).allSatisfy { $0.isClearable ?? true } }
-                .prefix(Self.readAllSyncMaxDismissals)
-                .map(\.pair))
-        guard !pairs.isEmpty else { return 0 }
+    private func syncReadAllDismissals(_ pairs: [DismissedSourcePair]) async -> Int {
+        guard !pairs.isEmpty, let engine, let broker else { return 0 }
         // #4 — the same send-initiated key-epoch repair as a single dismissal, once for the whole batch.
         await repairUnsealablePeers()
         let envelopes: [Envelope]
@@ -232,7 +227,7 @@ extension NotiSyncRuntime {
                 DismissedSourcePair(sourceClientId: d.sourceClientId, sourceKey: d.sourceKey),
                 dismissedAt: d.dismissedAt, queueForApp: false)
         }.value
-        if !markDismissed(sourceClientId: d.sourceClientId, sourceKey: d.sourceKey) {
+        if markDismissed(sourceClientId: d.sourceClientId, sourceKey: d.sourceKey) == nil {
             await Task.detached(priority: .userInitiated) {
                 PendingDismissalStore.append(PendingDismissalItem(
                     sourceClientId: d.sourceClientId, sourceKey: d.sourceKey, dismissedAt: d.dismissedAt))
@@ -273,7 +268,7 @@ extension NotiSyncRuntime {
 
     /// Remove every delivered/pending mirror for a source (NSE- and app-posted), echo-marking each so the
     /// reconciler doesn't read the removal back as a user dismissal.
-    private func removeMirrors(_ entries: [MirrorMapEntry], sourceClientId: String, sourceKey: String) async -> Bool {
+    private func removeMirrors(_ entries: [MirrorMapEntry], sourceClientId: String, sourceKey: String) async -> InboxDismissal? {
         let ids = entries.map(\.identifier)
         if !ids.isEmpty {
             await Task.detached(priority: .userInitiated) {

@@ -29,13 +29,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import net.extrawdw.apps.notisync.appicon.BundleIdMap
 import net.extrawdw.apps.notisync.appicon.IconResolver
-import net.extrawdw.apps.notisync.domain.MirrorRenderer
 import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.RenderPhase
 import net.extrawdw.notisync.protocol.ActionEvent
 import net.extrawdw.notisync.protocol.ActionKind
 import net.extrawdw.notisync.protocol.AssetRole
-import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.MediaCommand
@@ -78,9 +76,10 @@ class IosBridgeManager(
     /** Quiet in-place update to the own mesh ([MirrorEngine.sendNotificationViaDataSync]) — media updates. */
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int = { 0 },
     private val quietHours: QuietHoursPolicy,
-    private val renderer: MirrorRenderer,
-    /** Broadcast a dismissal to the mesh ([MirrorEngine.dismissLocal]). */
-    private val dismissMesh: suspend (ClientId, String) -> Unit,
+    private val renderLocal: (CapturedNotification, RenderPhase) -> Unit,
+    private val clearLocal: (ClientId, String) -> Unit,
+    /** Broadcast a dismissal to the mesh ([MirrorEngine.sourceRemoved]). */
+    private val dismissMesh: suspend (String) -> Unit,
 ) {
     private val adapter =
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -145,18 +144,18 @@ class IosBridgeManager(
         readAttribute = { entity, attr -> client?.readEntityAttribute(entity, attr) },
         quietHours = quietHours,
         renderLocal = { notif, update -> renderLocal(notif, if (update) RenderPhase.UPDATE else RenderPhase.INITIAL) },
-        clearLocal = { cid, key -> renderer.clear(cid, key) },
+        clearLocal = clearLocal,
         captureToMesh = { notif -> captureToMesh(notif) },
         sendQuietToMesh = { notif -> sendQuietToMesh(notif) },
-        dismissMesh = { cid, key -> dismissMesh(cid, key) },
+        dismissMesh = dismissMesh,
     )
 
     private val appNameCache =
         ConcurrentHashMap<String, String>() // bundleId -> resolved display name
-    private val uidToKey =
-        ConcurrentHashMap<Int, String>()        // ANCS notification UID -> mirror sourceKey
+    @Volatile
+    private var ancs = AncsSession()
 
-    // sourceKey -> reconnect-stable content key. Unlike [uidToKey] (session-scoped, cleared on disconnect) this
+    // sourceKey -> reconnect-stable content key. Unlike [ancs] (session-scoped, cleared on disconnect) this
     // SURVIVES a reconnect — the manager outlives the BLE link — so a dismissal can still be matched to the same
     // notification when it replays under a fresh UID. Bounded LRU so a long session can't grow it without end.
     private val keyToContent = java.util.Collections.synchronizedMap(
@@ -169,21 +168,6 @@ class IosBridgeManager(
     // was down, or the UID had already rotated. Drained in [onSourceEvent]: when such a notification replays we
     // clear it on the iPhone (with its fresh UID) instead of re-displaying it. Survives reconnect.
     private val pendingClear = java.util.Collections.synchronizedSet(HashSet<String>())
-
-    // UIDs we asked the iPhone to clear ourselves (dismiss-through), awaiting their EVENT_REMOVED. That removal
-    // must NOT re-broadcast to the mesh — the dismissal it answers already propagated there (it's what triggered
-    // the clear), so re-sending it would echo back to the peer that dismissed. Session-scoped, like [uidToKey].
-    private val selfClearedUids = java.util.Collections.synchronizedSet(HashSet<Int>())
-
-    // Source keys of LIVE calls this session — a ringing incoming call OR an answered/active one. This is the
-    // SINGLE guard that stops a dismissal from ending a call: [dismissOnIphone] (reached by every dismissal path —
-    // a local swipe, the ring-window timeout, a mesh peer relaying a dismissal) skips the ANCS negative for a key
-    // in here, since for a live call that negative is DECLINE (ringing) or HANG UP (active) and would drop the real
-    // call. Ending it needs the explicit Decline / Hang up button (the PERFORM action path). Kept in lockstep with
-    // [uidToKey] — added together in [onSourceEvent], and [onRemoved] drops uidToKey BEFORE this — so the guard is
-    // race-free (see [dismissOnIphone]). Session-scoped; a missed call / voicemail isn't tracked (its negative is a
-    // harmless "Clear", so a dismissal SHOULD clear it on the iPhone).
-    private val liveCallKeys = java.util.Collections.synchronizedSet(HashSet<String>())
 
     fun start() {
         if (advertisingLosses.tripped) return // The switch is being persisted and the service stopped.
@@ -535,6 +519,7 @@ class IosBridgeManager(
         handler.removeCallbacks(attachRunnable)
         connectedDevice = device
         refreshDeviceName(device)
+        val session = AncsSession()
         lateinit var c: IosGattClient
         c = IosGattClient(
             context = context,
@@ -549,7 +534,7 @@ class IosBridgeManager(
                     }
                 }
             },
-            onSourceEvent = { if (client === c) onSourceEvent(it) },
+            onSourceEvent = { if (client === c) onSourceEvent(c, session, it) },
             onBondNeeded = { if (client === c) ensureBond(device) },
             onDeviceName = { name ->
                 if (client === c) {
@@ -574,6 +559,7 @@ class IosBridgeManager(
             onAmsEntityUpdate = { if (client === c) amsBridge.onEntityUpdate(it) },
             onAmsSupportedCommands = { if (client === c) amsBridge.onSupportedCommands(it) },
         )
+        ancs = session
         client = c
         try {
             c.connect()
@@ -682,9 +668,6 @@ class IosBridgeManager(
         client?.close(); client = null
         connectedDevice = null
         amsBridge.onGone() // media state is session-scoped like the UID map below
-        uidToKey.clear() // UIDs are session-scoped; drop the removal map on disconnect
-        liveCallKeys.clear() // ditto — live-call protection is scoped to the connection
-        selfClearedUids.clear() // ditto — pending self-clear confirmations don't carry across sessions
         deviceRepo.clearDeviceName() // no device connected — don't leave a stale name in the FGS / tab / group labels
         deviceRepo.setStatus(IosBridgeStatus.ADVERTISING)
         syncAdvertising()
@@ -861,8 +844,8 @@ class IosBridgeManager(
 
     // ---- Notification handling ----
 
-    private fun onSourceEvent(packet: Ancs.SourcePacket) {
-        val c = client ?: return
+    private fun onSourceEvent(c: IosGattClient, session: AncsSession, packet: Ancs.SourcePacket) {
+        val event = session.begin(packet.notificationUid)
         // Diagnostic trace of the raw ANCS stream: we ADD / REMOVE a mirror only in response to these events —
         // there is NO independent local timer — so a call mirror that vanishes in under a second means iOS itself
         // sent us EVENT_REMOVED (evt=2) for it. evt: 0=added 1=modified 2=removed; cat 1=incoming-call.
@@ -875,9 +858,12 @@ class IosBridgeManager(
         val sourcePhone = iphoneId()
         val sourceName = deviceRepo.deviceName.value
         scope.launch {
-            if (client !== c) return@launch
+            if (client !== c || !event.isCurrent()) return@launch
             if (packet.isRemoved) {
-                onRemoved(packet); return@launch
+                event.remove { removed ->
+                    if (client === c) onRemoved(session, event.uid, removed)
+                }
+                return@launch
             }
             // The Notification Source packet has no app id — we must fetch attributes first, then filter.
             // Action labels ride along only when a positive action is advertised: a lone negative action
@@ -891,6 +877,7 @@ class IosBridgeManager(
                 includeActionLabels = packet.hasPositiveAction ||
                     (Ancs.isCallCategory(packet.categoryId) && packet.hasNegativeAction),
             ) ?: return@launch
+            if (client !== c || !event.isCurrent()) return@launch
             val bundleId = attrs.appId ?: return@launch
             val displayName = appNameCache.getOrPut(bundleId) {
                 BundleIdMap.displayName(bundleId) ?: c.fetchAppDisplayName(bundleId) ?: prettyName(
@@ -902,7 +889,7 @@ class IosBridgeManager(
                 displayName,
                 System.currentTimeMillis()
             ) // surface for opt-in even if not enabled
-            if (!registry.isEnabled(bundleId)) return@launch
+            if (!registry.isEnabled(bundleId) || client !== c || !event.isCurrent()) return@launch
 
             val record = AncsRecord(
                 packet,
@@ -929,42 +916,30 @@ class IosBridgeManager(
             )
             val captured = quietHours.atCapture(mapped)
             // Only ship the app icon as an asset when mirroring — a local render resolves the icon directly.
-            val notif = if (toMesh) attachAppIcon(captured, androidPkg) else captured
+            val prepared = if (toMesh) attachAppIcon(captured, androidPkg) else captured
             if (client !== c) return@launch
-            uidToKey[packet.notificationUid] = notif.sourceKey
-            // Track a live call (ringing or active) so its dismissal can't decline / hang up the real call on the
-            // iPhone (see [liveCallKeys]); only the explicit Decline / Hang up button may.
-            if (notif.callType == CallType.INCOMING || notif.callType == CallType.ONGOING) {
-                liveCallKeys.add(notif.sourceKey)
-            }
             val contentKey = contentKeyOf(record)
-            keyToContent[notif.sourceKey] = contentKey
-            // Dismissed earlier while the iPhone was unreachable? This replay (fresh UID this session) is our
-            // chance to clear it on the source instead of re-showing a notification the user already swiped.
-            if (pendingClear.remove(contentKey)) {
-                // A parked dismissal drained on replay → we PerformNotificationAction NEGATIVE and never render.
-                // For a call NEGATIVE = Decline/Hang-up, so if this fires for cat=1 it would end the call on
-                // arrival (and it never shows) — logged so it can be told apart from an iOS-side removal.
-                Log.i(TAG, "ANCS auto-clear on replay uid=${packet.notificationUid} cat=${packet.categoryId} → NEGATIVE (parked dismissal)")
-                selfClearedUids.add(packet.notificationUid) // our own clear → don't re-broadcast its removal
-                runCatching { c.performAction(packet.notificationUid, Ancs.ACTION_NEGATIVE) }
-                return@launch
+            var clearReplay = false
+            val notif = event.publish(prepared) { ordered ->
+                if (client !== c) return@publish
+                // Never park or replay a dismissal for a live call. ANCS NEGATIVE would end it.
+                if (session[event.uid]?.liveCall == true) {
+                    keyToContent.remove(ordered.sourceKey)
+                } else {
+                    keyToContent[ordered.sourceKey] = contentKey
+                    clearReplay = pendingClear.remove(contentKey)
+                }
+                if (!clearReplay && localDisplayEnabled()) {
+                    renderLocal(ordered, if (packet.isPreExisting) RenderPhase.REPLAY else RenderPhase.INITIAL)
+                }
+            } ?: return@launch
+            if (client !== c || !event.isCurrent()) return@launch
+            if (clearReplay) {
+                clearOnIphone(c, session, event.uid, notif.sourceKey)
+            } else if (toMesh) {
+                runCatching { captureToMesh(notif) }
             }
-
-            if (localDisplayEnabled()) {
-                // Backlog (PreExisting) replays quietly: post it silently rather than lowering its importance —
-                // a lowered importance would pin the channel to Silent for good (see MirrorChannels.ensure).
-                renderLocal(notif, if (packet.isPreExisting) RenderPhase.REPLAY else RenderPhase.INITIAL)
-            }
-            if (toMesh) runCatching { captureToMesh(notif) }
-        }
-    }
-
-    private fun renderLocal(notif: CapturedNotification, phase: RenderPhase) {
-        // The poster applies the stamped quietDelivery flag itself.
-        quietHours.ifDisplayed(notif, renderer) { _ ->
-            renderer.render(notif, silent = phase != RenderPhase.INITIAL, phase = phase)
-        }
+        }.invokeOnCompletion { event.finish() }
     }
 
     /** Attach the app icon as an asset when the mapped app is installed on THIS phone (else leave it to the
@@ -979,26 +954,22 @@ class IosBridgeManager(
         return notif.copy(appIcon = ref)
     }
 
-    private fun onRemoved(packet: Ancs.SourcePacket) {
-        val key = uidToKey.remove(packet.notificationUid)
-        // Diagnostic: this is the ONLY reason an ANCS mirror is cleared from the iPhone side. If a ringing-call
-        // mirror disappears, expect this line right before it — the iPhone removed the notification (whether the
-        // caller hung up, it went to voicemail, iOS handled the call in its own UI, or the UID rotated).
-        Log.i(
-            TAG,
-            "ANCS removed uid=${packet.notificationUid} key=$key liveCall=${key != null && key in liveCallKeys}"
-        )
-        if (key == null) return
-        liveCallKeys.remove(key) // call ended on the iPhone — no longer a live call to protect
-        // Drop the content mapping first: the dismissMesh below routes back through [dismissOnIphone], and with
-        // the notification already gone from the iPhone we don't want it to (re-)park a clear for a dead key.
+    private fun onRemoved(session: AncsSession, uid: Int, removed: AncsSession.Active) {
+        val key = removed.key
+        Log.i(TAG, "ANCS removed uid=$uid key=$key liveCall=${removed.liveCall}")
         keyToContent.remove(key)
-        renderer.clear(clientId, key)
-        // If this removal is the iPhone confirming a clear WE performed (dismiss-through), the dismissal that
-        // triggered it already reached the mesh — re-broadcasting would echo it back to the sender. Only a
-        // removal the user made on the iPhone itself propagates outward.
-        if (selfClearedUids.remove(packet.notificationUid)) return
-        scope.launch { runCatching { dismissMesh(clientId, key) } }
+        clearLocal(clientId, key)
+        // The mesh already knows about removals confirming our own dismiss-through.
+        if (!session.selfCleared.remove(uid)) scope.launch { runCatching { dismissMesh(key) } }
+    }
+
+    private suspend fun clearOnIphone(c: IosGattClient, session: AncsSession, uid: Int, sourceKey: String) {
+        val active = session[uid] ?: return
+        if (client !== c || active.key != sourceKey || active.liveCall) return
+        session.selfCleared.add(uid)
+        if (!runCatching { c.performAction(uid, Ancs.ACTION_NEGATIVE) }.getOrDefault(false)) {
+            session.selfCleared.remove(uid)
+        }
     }
 
     /**
@@ -1013,19 +984,11 @@ class IosBridgeManager(
     fun dismissOnIphone(sourceKey: String) {
         val parts = sourceKey.split('|')
         if (parts.size < 4 || parts[0] != "ancs") return // not an ANCS source key
-        // A live call (ringing OR active): a plain dismissal (mirror swipe, ring-window timeout, or a mesh-relayed
-        // dismissal — all funnel here) must NOT perform the ANCS negative action — for a call that's DECLINE
-        // (ringing) or HANG UP (active), which would drop the real call. Declining / hanging up requires the
-        // explicit Decline / Hang up button (performAncsAction). Race-free: the NEGATIVE below only fires while
-        // uidToKey still maps this uid, and [onRemoved] drops uidToKey before liveCallKeys — so a still-live call
-        // is always still tracked here. The mirror is already gone locally; the call continues on the iPhone.
-        if (sourceKey in liveCallKeys) return
         val uid = parts[3].toIntOrNull() ?: return
-        // Live this session (same UID still mapped to this exact key) on our connected iPhone → clear now.
         val c = client
-        if (c != null && parts[1] == iphoneId() && uidToKey[uid] == sourceKey) {
-            selfClearedUids.add(uid) // our own clear → its EVENT_REMOVED must not re-broadcast to the mesh
-            scope.launch { runCatching { c.performAction(uid, Ancs.ACTION_NEGATIVE) } }
+        val session = ancs
+        if (c != null && parts[1] == iphoneId() && session[uid]?.key == sourceKey) {
+            scope.launch { clearOnIphone(c, session, uid, sourceKey) }
             return
         }
         // Otherwise defer: clear it when it next replays. Keyed by content (not the rotating UID) so it matches
@@ -1061,7 +1024,7 @@ class IosBridgeManager(
         if (parts.size < 4 || parts[0] != "ancs") return // not an ANCS source key
         val uid = parts[3].toIntOrNull() ?: return
         val c = client ?: return
-        if (parts[1] != iphoneId() || uidToKey[uid] != event.sourceKey) return // stale UID / other iPhone
+        if (parts[1] != iphoneId() || ancs[uid]?.key != event.sourceKey) return // stale UID / other iPhone
         scope.launch { runCatching { c.performAction(uid, event.actionIndex) } }
     }
 

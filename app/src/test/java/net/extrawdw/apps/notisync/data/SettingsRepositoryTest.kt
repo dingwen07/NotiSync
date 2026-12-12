@@ -28,8 +28,8 @@ class SettingsRepositoryTest {
         assertEquals(emptyList<QuietHoursWindow>(), first.globalQuietHours.value)
         assertEquals(QuietHoursOverride(), first.ancsQuietHours.value)
         assertEquals(QuietDeliveryBehavior.SILENT, first.quietDeliveryBehavior.value)
-        val windows = listOf(QuietHoursWindow(22 * 60, 7 * 60, setOf(5)))
-        val override = QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, windows)
+        val windows = QuietHoursDirection.entries.map { QuietHoursWindow(22 * 60, 7 * 60, setOf(5), it) }
+        val override = QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, listOf(windows.first()))
         first.setGlobalQuietHours(windows)
         first.setAncsQuietHours(override)
         first.setQuietDeliveryBehavior(QuietDeliveryBehavior.SUPPRESS)

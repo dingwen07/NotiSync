@@ -4,6 +4,7 @@ import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
 import net.extrawdw.notisync.protocol.OriginPlatform
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -63,6 +64,38 @@ class QuietHoursTest {
     private val notification = CapturedNotification(sourceClientId = ClientId("source"), sourceKey = "key",
         packageName = "com.example", appLabel = "Example", postTime = 0)
 
+    @Test fun eitherEndpointCanQuietDeliveryAtItsOwnLocalTime() {
+        var now = monday
+        for (direction in QuietHoursDirection.entries) {
+            val policy = QuietHoursPolicy(
+                globalWindows = { listOf(QuietHoursWindow(22 * 60, 7 * 60, setOf(7), direction)) },
+                localTime = { now },
+            )
+            now = monday
+            val sent = policy.atCapture(notification)
+            assertEquals(direction != QuietHoursDirection.RECEIVING, sent.quietDelivery)
+            assertEquals(direction != QuietHoursDirection.SENDING, policy.atReceipt(notification).quietDelivery)
+            assertTrue(policy.atReceipt(sent).quietDelivery)
+            now = monday.withHour(7)
+            assertEquals(sent, policy.atReceipt(sent))
+            assertFalse(policy.atCapture(notification).quietDelivery)
+            assertFalse(policy.atReceipt(notification).quietDelivery)
+        }
+    }
+
+    @Test fun sendingOverridesCannotDisableReceivingOrChangeTheForwardedCopy() {
+        val off = QuietHoursOverride(QuietHoursOverrideMode.OFF)
+        val policy = QuietHoursPolicy(
+            globalWindows = { listOf(QuietHoursWindow(direction = QuietHoursDirection.BOTH)) },
+            appOverride = { off }, ancsOverride = { off }, localTime = { monday },
+        )
+        for (origin in OriginPlatform.entries) {
+            val outgoing = policy.atCapture(notification.copy(originPlatform = origin))
+            assertTrue(policy.atReceipt(outgoing).quietDelivery)
+            assertFalse(outgoing.quietDelivery)
+        }
+    }
+
     @Test fun androidPerAppOverridesGlobalWithoutUsingAncsOverride() {
         val off = QuietHoursOverride(QuietHoursOverrideMode.OFF)
         fun active(app: QuietHoursOverride?, windows: List<QuietHoursWindow> = global) = QuietHoursPolicy(
@@ -76,6 +109,39 @@ class QuietHoursTest {
             listOf(QuietHoursWindow(720, 780)))))
         assertFalse(active(QuietHoursOverride(QuietHoursOverrideMode.CUSTOM)))
         assertTrue(active(QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, global), emptyList()))
+    }
+
+    @Test fun combinedScheduleMatchesEitherSendingScheduleAndTracksGlobalEdits() {
+        var now = monday
+        var globals = listOf(
+            QuietHoursWindow(22 * 60, 7 * 60, setOf(7), QuietHoursDirection.BOTH),
+            QuietHoursWindow(8 * 60, 10 * 60, direction = QuietHoursDirection.RECEIVING),
+        )
+        val lunch = QuietHoursWindow(12 * 60, 13 * 60)
+        var combined = QuietHoursOverride(QuietHoursOverrideMode.CUSTOM, listOf(lunch), includeGlobal = true)
+        val policy = QuietHoursPolicy(
+            globalWindows = { globals }, appOverride = { combined }, ancsOverride = { combined }, localTime = { now },
+        )
+        for (origin in OriginPlatform.entries) {
+            val capture = notification.copy(originPlatform = origin)
+            fun quietAt(hour: Int): Boolean {
+                now = monday.withHour(hour)
+                return policy.atCapture(capture).quietDelivery
+            }
+            assertTrue(quietAt(2))
+            assertFalse(quietAt(9))
+            assertTrue(policy.atReceipt(capture).quietDelivery)
+            assertTrue(quietAt(12))
+            assertFalse(policy.atReceipt(capture).quietDelivery)
+            assertFalse(quietAt(13))
+        }
+
+        globals = listOf(QuietHoursWindow(13 * 60, 14 * 60))
+        combined = combined.copy(windows = emptyList())
+        now = monday.withHour(13)
+        assertTrue(policy.atCapture(notification).quietDelivery)
+        now = monday
+        assertFalse(policy.atCapture(notification).quietDelivery)
     }
 
     @Test fun ancsOverridesGlobalWithoutLookingUpTheAndroidApp() {

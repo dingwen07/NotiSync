@@ -1,5 +1,6 @@
 package net.extrawdw.apps.notisync.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,6 +41,7 @@ import net.extrawdw.apps.notisync.R
 import net.extrawdw.apps.notisync.data.AppConfigRepository
 import net.extrawdw.apps.notisync.data.PerAppConfig
 import net.extrawdw.apps.notisync.data.SeenChannel
+import net.extrawdw.apps.notisync.ui.icons.material.outlined.chevron_right as ChevronRightIcon
 import kotlin.math.roundToInt
 
 /**
@@ -135,7 +137,14 @@ internal fun AppConfigSheet(
                         onCheckedChange = { appConfig.setMirrorMediaPlaybackToIos(app.packageName, it) },
                     )
 
-                    QuietHoursRow(quietHoursSummary(cfg.quietHours)) { showQuietHours = true }
+                    SettingRow(
+                        title = stringResource(R.string.quiet_hours_title),
+                        subtitle = quietHoursSummary(cfg.quietHours),
+                        modifier = Modifier.clickable { showQuietHours = true },
+                        subtitleLines = 2,
+                    ) {
+                        Icon(ChevronRightIcon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
 
                     if (!wide) HorizontalDivider(Modifier.padding(horizontal = 20.dp))
                 }
@@ -321,7 +330,6 @@ private fun ChannelRow(
     }
 }
 
-/** A title + subtitle row with a trailing [Switch] — the sheet's ongoing-notifications toggle. */
 @Composable
 private fun SettingSwitchRow(
     title: String,
@@ -329,10 +337,26 @@ private fun SettingSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    SettingRow(
+        title = title,
+        subtitle = subtitle,
+        modifier = Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+    ) {
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingRow(
+    title: String,
+    subtitle: String,
+    modifier: Modifier,
+    subtitleLines: Int = Int.MAX_VALUE,
+    trailing: @Composable () -> Unit,
+) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(horizontal = 20.dp, vertical = 8.dp)
             .heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -344,8 +368,10 @@ private fun SettingSwitchRow(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = subtitleLines,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        trailing()
     }
 }

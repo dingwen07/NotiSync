@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import net.extrawdw.apps.notisync.channel.InboundMessage
 import net.extrawdw.apps.notisync.channel.SecureChannel
 import net.extrawdw.apps.notisync.data.ActivityEvent
+import net.extrawdw.apps.notisync.data.QuietHoursDirection
 import net.extrawdw.apps.notisync.data.QuietHoursWindow
 import net.extrawdw.apps.notisync.data.QuietDeliveryBehavior
 import net.extrawdw.apps.notisync.data.ActivityLog
@@ -403,6 +404,34 @@ class MirrorEngineTest {
     }
 
     @Test
+    fun receivingWindowQuietsFreshCallsAndSuppressesMediaWithoutASenderStamp() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        var behavior = QuietDeliveryBehavior.SILENT
+        val policy = QuietHoursPolicy(
+            globalWindows = { listOf(QuietHoursWindow(0, 1440, direction = QuietHoursDirection.RECEIVING)) },
+            behavior = { behavior },
+        )
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer,
+            now = { 100L }, quietHours = policy)
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        val call = sampleNotif(peer.clientId).copy(callType = CallType.INCOMING, postTime = 100L, silentUpdate = true)
+        deliver(call)
+        assertEquals(RenderPhase.UPDATE, renderer.lastPhase)
+        assertEquals(1, renderer.silentRenders)
+        behavior = QuietDeliveryBehavior.SUPPRESS
+        deliver(call.copy(callType = CallType.ONGOING, postTime = 101L))
+        assertEquals(listOf(peer.clientId to call.sourceKey), renderer.clearedRingingCalls)
+        deliver(sampleNotif(peer.clientId).copy(sourceKey = "media", style = NotificationStyle.MEDIA))
+        assertEquals(listOf(peer.clientId to "media"), renderer.cleared)
+        assertEquals(1, renderer.renders)
+    }
+
+    @Test
     fun suppressedQuietDeliveryAdvancesWatermarkWithoutRenderingFetchingLoggingOrRecordingMirror() {
         val me = newSigner()
         val peer = newSigner()
@@ -449,14 +478,46 @@ class MirrorEngineTest {
     }
 
     @Test
+    fun suppressedMediaClearsLiveControlsAndAllowsLaterPlayback() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        val policy = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer, quietHours = policy)
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        val media = sampleNotif(peer.clientId).copy(style = NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW,
+            postTime = 10L, mediaIsPlaying = true)
+        deliver(media)
+        val pause = media.copy(silentUpdate = true, quietDelivery = true, mediaIsPlaying = false, postTime = 20L)
+        deliver(pause)
+        assertEquals(1, renderer.renders)
+        assertEquals(listOf(peer.clientId to media.sourceKey), renderer.cleared)
+        deliver(media.copy(postTime = 30L))
+        deliver(pause)
+        assertEquals(2, renderer.renders)
+        assertEquals(1, renderer.cleared.size)
+
+        // A local AMS capture uses the same policy without a mesh envelope or silentUpdate flag.
+        val ams = iosNotif(me.clientId).copy(style = NotificationStyle.MEDIA, quietDelivery = true)
+        mirror.lifecycle.renderLocal(ams, RenderPhase.INITIAL)
+        assertEquals(2, renderer.renders)
+        assertEquals(me.clientId to ams.sourceKey, renderer.cleared.last())
+        assertTrue(renderer.clearedRingingCalls.isEmpty())
+    }
+
+    @Test
     fun suppressedAncsAnswerClearsOnlyTheMatchingRingingMirror() {
         val renderer = RecordingRenderer()
         val policy = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+        val lifecycle = MirrorLifecycle(renderer, policy)
         val call = iosNotif(ClientId("bridge")).copy(category = MirrorCategory.CALL, quietDelivery = true)
         // ANCS also uses the call category for missed calls and voicemail.
         fun deliver(type: CallType?) {
             val notif = call.copy(callType = type)
-            policy.ifDisplayed(notif, renderer) { quiet -> renderer.render(notif, silent = quiet) }
+            lifecycle.renderLocal(notif, RenderPhase.INITIAL)
         }
         deliver(null)
         deliver(CallType.INCOMING)
@@ -617,7 +678,7 @@ class MirrorEngineTest {
         val canceled = mutableListOf<String>()
         mirror.originalCanceler = OriginalCanceler { canceled.add(it) }
 
-        val event = DismissEvent(own.clientId, "0|com.x|1|t", 1L)
+        val event = DismissEvent(me.clientId, "0|com.x|1|t", 1L)
         channel.deliver(
             seal(
                 own,
@@ -630,9 +691,29 @@ class MirrorEngineTest {
             DeliveryMode.WEBSOCKET,
         )
 
-        assertEquals(listOf(own.clientId to "0|com.x|1|t"), renderer.cleared)
+        assertEquals(listOf(me.clientId to "0|com.x|1|t"), renderer.cleared)
         assertEquals(listOf("0|com.x|1|t"), canceled)
         assertEquals(DeliveryMode.WEBSOCKET, activityLog.events.value.single().deliveryMode)
+    }
+
+    @Test
+    fun observerClearsOnlyTheMirrorEvenIfALocalKeyMatches() = runBlocking {
+        val me = newSigner()
+        val keys = newHpke()
+        val peer = newSigner()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, newHpke().publicKeyset)) }
+        val renderer = RecordingRenderer()
+        val (channel, mirror) = engine(me, keys.privateKeyset, trust, renderer)
+        val canceled = mutableListOf<String>()
+        mirror.originalCanceler = OriginalCanceler { canceled.add(it) }
+        mirror.iosOriginCanceler = OriginalCanceler { canceled.add(it) }
+        val source = ClientId("third-device")
+        val event = DismissEvent(source, "0|com.x|1|t", 10L)
+        channel.deliver(seal(peer, MessageType.DISMISSAL, ProtocolCodec.encodeToCbor(event),
+            me.clientId, keys.publicKeyset, "observer"))
+        assertEquals(listOf(source to event.sourceKey), renderer.cleared)
+        mirror.dismissLocal(source, "ancs|ip|com.x|7")
+        assertTrue(canceled.isEmpty())
     }
 
     @Test
@@ -650,6 +731,8 @@ class MirrorEngineTest {
 
         // Swiping an iOS mirror locally doesn't remove it from the iPhone, so the dismissal must be propagated.
         mirror.dismissLocal(me.clientId, "ancs|ip|com.x|7")
+        mirror.sourceRemoved("ancs|ip|com.x|8")
+        mirror.dismissLocal(me.clientId, "ancs|ip|com.x|9", syncToMesh = false)
 
         assertEquals(listOf("ancs|ip|com.x|7"), iosCleared)
     }
@@ -668,7 +751,7 @@ class MirrorEngineTest {
         mirror.iosOriginCanceler = OriginalCanceler { iosCleared.add(it) }
 
         // A peer's dismissal must clear the bridged iPhone notification too (like cancelling an Android original).
-        val event = DismissEvent(own.clientId, "ancs|ip|com.x|7", 1L)
+        val event = DismissEvent(me.clientId, "ancs|ip|com.x|7", 1L)
         channel.deliver(
             seal(
                 own,
