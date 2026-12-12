@@ -1056,6 +1056,10 @@ nonisolated enum SshKeyProviderStore {
                   key.recoveryRecordJSON?.isEmpty == false,
                   key.backupState != true || key.backupEligible == true else { return false }
         } else {
+            if key.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519.rawValue {
+                guard key.origin == SshKeyOrigin.GENERATED.rawValue,
+                      key.approvalPolicy == SshApprovalPolicy.ALWAYS_ASK.rawValue else { return false }
+            }
             guard key.algorithm != SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256.rawValue,
                   key.operationalProvider == SshOperationalKeyProvider.APPLE_KEYCHAIN.rawValue,
                   key.securityLevel == SshStorageSecurityLevel.KEYCHAIN.rawValue else { return false }

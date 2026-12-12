@@ -680,7 +680,8 @@ final class NotificationService: UNNotificationServiceExtension {
                 return .rsaSHA512
             }
             return nil
-        case .WEBAUTHN_SK_ECDSA_NISTP256, nil:
+        case .WEBAUTHN_SK_ECDSA_NISTP256, .SSH_MLDSA44_ED25519, nil:
+            // Hybrid keys always go to manual review in the app.
             return nil
         }
     }

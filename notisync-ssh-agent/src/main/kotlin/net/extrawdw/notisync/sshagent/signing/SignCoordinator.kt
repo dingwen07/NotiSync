@@ -13,6 +13,7 @@ import net.extrawdw.notisync.protocol.DesktopProcessContextSource
 import net.extrawdw.notisync.protocol.SshConnectionDirection
 import net.extrawdw.notisync.protocol.SshDestinationContext
 import net.extrawdw.notisync.protocol.SshDestinationProvenance
+import net.extrawdw.notisync.protocol.SshRememberDisposition
 import net.extrawdw.notisync.protocol.SshSignCancellationReason
 import net.extrawdw.notisync.protocol.SshSignRequest
 import net.extrawdw.notisync.protocol.SshSignRequestCancelled
@@ -103,7 +104,7 @@ class SignCoordinator(
             processContext = processContext,
             destinationContext = destinationContext,
             connectionId = connectionId,
-            confirmationRequired = confirmationRequired,
+            confirmationRequired = confirmationRequired || method == SshSignatureMethod.MLDSA44_ED25519,
         )
         val operation = SignOperation(request, method)
         journal.begin(request)
@@ -139,11 +140,14 @@ class SignCoordinator(
         val operation = operations[result.requestId]
         if (operation == null || !operation.matches(authenticatedProvider, result)) return
         val normalized = if (result.kind == SshSignResultKind.SIGNED) {
-            val signatureBlob = requireNotNull(result.signature).signatureBlob
-            if (SshSignatureVerifier.verify(
+            val signature = requireNotNull(result.signature)
+            val approvalAllowed = operation.method != SshSignatureMethod.MLDSA44_ED25519 ||
+                signature.rememberDisposition == SshRememberDisposition.NONE ||
+                signature.rememberDisposition == SshRememberDisposition.NOT_ALLOWED_FOR_KEY
+            if (approvalAllowed && SshSignatureVerifier.verify(
                     operation.request.publicKeyBlob,
                     operation.request.data,
-                    signatureBlob,
+                    signature.signatureBlob,
                     operation.method,
                     config.allowLegacyRsaSha1,
                 )
@@ -152,7 +156,7 @@ class SignCoordinator(
                 signature = null,
                 failure = net.extrawdw.notisync.protocol.SshProviderFailure(
                     net.extrawdw.notisync.protocol.SshProviderFailureCode.INTERNAL_FAILURE,
-                    message = "provider returned an invalid signature",
+                    message = "provider returned an invalid signature or approval disposition",
                 ),
             )
         } else result
@@ -330,6 +334,7 @@ class SignCoordinator(
 
     private fun SshSignatureMethod.toProtocolAlgorithm(): SshSignatureAlgorithm = when (this) {
         SshSignatureMethod.ED25519 -> SshSignatureAlgorithm.SSH_ED25519
+        SshSignatureMethod.MLDSA44_ED25519 -> SshSignatureAlgorithm.SSH_MLDSA44_ED25519
         SshSignatureMethod.RSA_SHA2_256 -> SshSignatureAlgorithm.RSA_SHA2_256
         SshSignatureMethod.RSA_SHA2_512 -> SshSignatureAlgorithm.RSA_SHA2_512
         SshSignatureMethod.ECDSA_NISTP256 -> SshSignatureAlgorithm.ECDSA_NISTP256

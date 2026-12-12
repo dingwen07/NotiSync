@@ -10,12 +10,12 @@ nonisolated enum SshAgentSyncKind: String, Codable, Sendable {
 }
 
 nonisolated enum SshKeyAlgorithm: String, Codable, Sendable {
-    case SSH_ED25519, SSH_RSA, ECDSA_NISTP256, WEBAUTHN_SK_ECDSA_NISTP256
+    case SSH_ED25519, SSH_RSA, ECDSA_NISTP256, WEBAUTHN_SK_ECDSA_NISTP256, SSH_MLDSA44_ED25519
 }
 
 nonisolated enum SshSignatureAlgorithm: String, Codable, Sendable {
     case SSH_ED25519, RSA_SHA2_256, RSA_SHA2_512, ECDSA_NISTP256
-    case WEBAUTHN_SK_ECDSA_NISTP256, RSA_SHA1_LEGACY
+    case WEBAUTHN_SK_ECDSA_NISTP256, RSA_SHA1_LEGACY, SSH_MLDSA44_ED25519
 }
 
 nonisolated enum SshKeyOrigin: String, Codable, Sendable {
@@ -520,13 +520,14 @@ nonisolated extension KMPProtocolBridge {
             revision: value.revision,
             generatedAt: value.generatedAt,
             respondingToRequestId: value.respondingToRequestId,
-            keys: value.keys.map(toKmp),
+            keys: value.keys.filter { $0.algorithm != .SSH_MLDSA44_ED25519 }.map(toKmp),
             providerHealth: strictKmpEnum(
                 value.providerHealth,
                 entries: NotiSyncProtocol.SshProviderHealth.entries,
                 field: "snapshot.providerHealth",
                 name: { $0.name }
-            )
+            ),
+            hybridKeys: value.keys.filter { $0.algorithm == .SSH_MLDSA44_ED25519 }.map(toKmp)
         )
     }
 
@@ -868,7 +869,7 @@ nonisolated extension KMPProtocolBridge {
             revision: value.revision,
             generatedAt: value.generatedAt,
             respondingToRequestId: value.respondingToRequestId,
-            keys: try value.keys.map(fromKmp),
+            keys: try value.allKeys.map(fromKmp),
             providerHealth: try strictNativeEnum(value.providerHealth.name, as: SshProviderHealth.self, field: "snapshot.providerHealth")
         )
     }

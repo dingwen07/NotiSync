@@ -281,6 +281,7 @@ object SshPrivateKeyFileParser {
             }
         }
         val jcaName = when (keyType) {
+            SshKeyType.MLDSA44_ED25519 -> error("Hybrid SSH keys must be generated on this device")
             SshKeyType.ED25519 -> "Ed25519"
             SshKeyType.RSA -> "SHA256withRSA"
             SshKeyType.ECDSA_NISTP256 -> "SHA256withECDSA"
@@ -303,6 +304,7 @@ object SshPrivateKeyFileParser {
         val privateBytes = requireNotNull(pair.private.encoded) { "SSH private key cannot be stored" }
         return ParsedSshPrivateKeyFile(
             algorithm = when (keyType) {
+                SshKeyType.MLDSA44_ED25519 -> error("Hybrid SSH keys must be generated on this device")
                 SshKeyType.ED25519 -> SshKeyAlgorithm.SSH_ED25519
                 SshKeyType.RSA -> SshKeyAlgorithm.SSH_RSA
                 SshKeyType.ECDSA_NISTP256 -> SshKeyAlgorithm.ECDSA_NISTP256
