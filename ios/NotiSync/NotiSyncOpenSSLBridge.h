@@ -17,6 +17,7 @@ typedef enum NSSshManagedKeyAlgorithm {
     NSSshManagedKeyAlgorithmEd25519 = 1,
     NSSshManagedKeyAlgorithmRSA = 2,
     NSSshManagedKeyAlgorithmECDSANistP256 = 3,
+    NSSshManagedKeyAlgorithmMLDSA44Ed25519 = 4,
 } NSSshManagedKeyAlgorithm;
 
 typedef enum NSSshManagedSignatureAlgorithm {
@@ -25,6 +26,7 @@ typedef enum NSSshManagedSignatureAlgorithm {
     NSSshManagedSignatureAlgorithmRSASHA512 = 3,
     NSSshManagedSignatureAlgorithmECDSANistP256 = 4,
     NSSshManagedSignatureAlgorithmRSASHA1Legacy = 5,
+    NSSshManagedSignatureAlgorithmMLDSA44Ed25519 = 6,
 } NSSshManagedSignatureAlgorithm;
 
 // Blocking callbacks used to nest the existing screen PSK-TLS protocol inside an ordered Relay
@@ -125,6 +127,11 @@ NSSshManagedKey *NSSshManagedKeyImport(
     size_t passphraseLength,
     char *errorBuffer,
     size_t errorBufferLength
+);
+
+// Restores a device-generated composite PKCS#8 from the managed Keychain record.
+NSSshManagedKey *NSSshManagedKeyRestoreHybrid(
+    const uint8_t *encoded, size_t length, char *errorBuffer, size_t errorBufferLength
 );
 
 NSSshManagedKey *NSSshManagedKeyCreateEd25519(

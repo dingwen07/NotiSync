@@ -3,12 +3,14 @@ import Security
 
 nonisolated enum SshManagedKeyAlgorithm: String, Codable, CaseIterable, Sendable {
     case ed25519 = "SSH_ED25519"
+    case mlDsa44Ed25519 = "SSH_MLDSA44_ED25519"
     case rsa = "SSH_RSA"
     case ecdsaNistP256 = "ECDSA_NISTP256"
 
     var publicWireName: String {
         switch self {
         case .ed25519: "ssh-ed25519"
+        case .mlDsa44Ed25519: "ssh-mldsa44-ed25519"
         case .rsa: "ssh-rsa"
         case .ecdsaNistP256: "ecdsa-sha2-nistp256"
         }
@@ -17,6 +19,7 @@ nonisolated enum SshManagedKeyAlgorithm: String, Codable, CaseIterable, Sendable
 
 nonisolated enum SshManagedSignatureAlgorithm: String, Codable, CaseIterable, Sendable {
     case ed25519 = "SSH_ED25519"
+    case mlDsa44Ed25519 = "SSH_MLDSA44_ED25519"
     case rsaSHA256 = "RSA_SHA2_256"
     case rsaSHA512 = "RSA_SHA2_512"
     case ecdsaNistP256 = "ECDSA_NISTP256"
@@ -25,6 +28,7 @@ nonisolated enum SshManagedSignatureAlgorithm: String, Codable, CaseIterable, Se
     var wireName: String {
         switch self {
         case .ed25519: "ssh-ed25519"
+        case .mlDsa44Ed25519: "ssh-mldsa44-ed25519"
         case .rsaSHA256: "rsa-sha2-256"
         case .rsaSHA512: "rsa-sha2-512"
         case .ecdsaNistP256: "ecdsa-sha2-nistp256"
@@ -85,6 +89,7 @@ nonisolated enum SshManagedKeyProvider {
         let bridgeAlgorithm: NSSshManagedKeyAlgorithm
         switch algorithm {
         case .ed25519: bridgeAlgorithm = NSSshManagedKeyAlgorithmEd25519
+        case .mlDsa44Ed25519: bridgeAlgorithm = NSSshManagedKeyAlgorithmMLDSA44Ed25519
         case .rsa: bridgeAlgorithm = NSSshManagedKeyAlgorithmRSA
         case .ecdsaNistP256: bridgeAlgorithm = NSSshManagedKeyAlgorithmECDSANistP256
         }
@@ -263,7 +268,16 @@ nonisolated enum SshManagedKeyProvider {
               !material.publicKeyBlob.isEmpty, material.publicKeyBlob.count <= 16 * 1024 else {
             throw SshManagedKeyProviderError.cryptographicFailure("Stored SSH key material is outside the allowed bounds.")
         }
-        let key = try OpenSSLManagedSSHKey.importEncoded(material.privateKeyPKCS8, passphrase: nil)
+        let key: OpenSSLManagedSSHKey
+        if material.algorithm == .mlDsa44Ed25519 {
+            key = try OpenSSLManagedSSHKey.create { error, count in
+                material.privateKeyPKCS8.withUnsafeBytes { bytes in
+                    NSSshManagedKeyRestoreHybrid(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, error, count)
+                }
+            }
+        } else {
+            key = try OpenSSLManagedSSHKey.importEncoded(material.privateKeyPKCS8, passphrase: nil)
+        }
         guard key.algorithm == material.algorithm, try key.publicKeyBlob() == material.publicKeyBlob else {
             throw SshManagedKeyProviderError.cryptographicFailure("Stored SSH private and public key material do not match.")
         }
@@ -275,7 +289,7 @@ nonisolated enum SshManagedKeyProvider {
         matches key: SshManagedKeyAlgorithm
     ) -> Bool {
         switch (key, signature) {
-        case (.ed25519, .ed25519),
+        case (.ed25519, .ed25519), (.mlDsa44Ed25519, .mlDsa44Ed25519),
              (.rsa, .rsaSHA256), (.rsa, .rsaSHA512), (.rsa, .rsaSHA1Legacy),
              (.ecdsaNistP256, .ecdsaNistP256): true
         default: false
@@ -296,6 +310,7 @@ private nonisolated final class OpenSSLManagedSSHKey: @unchecked Sendable {
     var algorithm: SshManagedKeyAlgorithm {
         switch NSSshManagedKeyGetAlgorithm(pointer).rawValue {
         case NSSshManagedKeyAlgorithmEd25519.rawValue: .ed25519
+        case NSSshManagedKeyAlgorithmMLDSA44Ed25519.rawValue: .mlDsa44Ed25519
         case NSSshManagedKeyAlgorithmRSA.rawValue: .rsa
         case NSSshManagedKeyAlgorithmECDSANistP256.rawValue: .ecdsaNistP256
         default: preconditionFailure("validated OpenSSL key has an unknown algorithm")
@@ -420,6 +435,7 @@ private nonisolated final class OpenSSLManagedSSHKey: @unchecked Sendable {
         let bridgeAlgorithm: NSSshManagedSignatureAlgorithm
         switch algorithm {
         case .ed25519: bridgeAlgorithm = NSSshManagedSignatureAlgorithmEd25519
+        case .mlDsa44Ed25519: bridgeAlgorithm = NSSshManagedSignatureAlgorithmMLDSA44Ed25519
         case .rsaSHA256: bridgeAlgorithm = NSSshManagedSignatureAlgorithmRSASHA256
         case .rsaSHA512: bridgeAlgorithm = NSSshManagedSignatureAlgorithmRSASHA512
         case .ecdsaNistP256: bridgeAlgorithm = NSSshManagedSignatureAlgorithmECDSANistP256

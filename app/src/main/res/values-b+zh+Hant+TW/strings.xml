@@ -110,6 +110,8 @@
     <string name="ssh_key_provider_export_details">匯出</string>
     <string name="ssh_key_provider_export_available">可用</string>
     <string name="ssh_key_provider_export_copy_protection">由 Android Keystore 保護 · %1$s</string>
+    <string name="ssh_key_provider_hybrid_short">混合</string>
+    <string name="ssh_key_provider_generated_hybrid">ML-DSA-44 + Ed25519 需要 OpenSSH 10.6 等相容軟體。私密金鑰由 Android Keystore 加密儲存，簽章在應用程式記憶體中完成，每次都需核准。不保留可匯出的副本。</string>
     <string name="ssh_key_provider_storage_android_keystore_wrapped">軟體封裝</string>
     <string name="ssh_key_provider_storage_credential_manager_webauthn">憑證管理員 · WebAuthn</string>
     <string name="ssh_key_provider_webauthn_action">通行金鑰</string>

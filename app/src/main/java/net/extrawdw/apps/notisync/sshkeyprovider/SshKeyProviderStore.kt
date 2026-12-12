@@ -206,7 +206,8 @@ class PreparedSshWebAuthnSignature internal constructor(
 
 internal sealed interface PreparedSignatureOperation {
     data object Direct : PreparedSignatureOperation
-    data class Wrapped(val unwrap: PreparedWrappedOperationalUnwrap) : PreparedSignatureOperation
+    data class Wrapped(val unwrap: PreparedWrappedOperationalUnwrap, val algorithm: SshKeyAlgorithm) :
+        PreparedSignatureOperation
 }
 
 class PreparedSshKeyExport internal constructor(
@@ -454,7 +455,7 @@ class SshKeyProviderStore internal constructor(
     @Synchronized
     internal fun managementSnapshot(provider: ClientId, now: Long): VersionedSshKeyProviderManagementSnapshot {
         val snapshot = SshKeyProviderManagementSnapshot(
-            keys = snapshot(provider, null, now).keys,
+            keys = snapshot(provider, null, now).allKeys,
             requests = activeRequests(),
             knownHosts = knownHosts(),
             rememberedAuthorizations = rememberedAuthorizations(),
@@ -527,7 +528,11 @@ class SshKeyProviderStore internal constructor(
                 }
             }
         }
-        return SshKeysSnapshot(provider, state.first, state.second, now, respondingToRequestId, keys, SshProviderHealth.HEALTHY)
+        val (hybrid, legacy) = keys.partition { it.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519 }
+        return SshKeysSnapshot(
+            provider, state.first, state.second, now, respondingToRequestId, legacy, SshProviderHealth.HEALTHY,
+            hybridKeys = hybrid,
+        )
     }
 
     @Synchronized
@@ -836,13 +841,16 @@ class SshKeyProviderStore internal constructor(
         require(name.isNotEmpty() && name.encodeToByteArray().size <= SshAgentLimits.MAX_DISPLAY_NAME_UTF8_BYTES) {
             "key name is outside the allowed bounds"
         }
-        return if (allowExport) {
+        require(!allowExport || algorithm != SshKeyAlgorithm.SSH_MLDSA44_ED25519) {
+            "Hybrid SSH keys cannot be exported"
+        }
+        return if (allowExport || algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519) {
             generateSoftwareKey(
                 algorithm,
                 name,
                 now,
                 rsaKeySizeBits,
-                exportCopyBackendPolicy,
+                exportCopyBackendPolicy.takeIf { allowExport },
                 userVerificationPolicy = userVerificationPolicy,
             )
         } else {
@@ -861,10 +869,11 @@ class SshKeyProviderStore internal constructor(
         name: String,
         now: Long,
         rsaKeySizeBits: Int,
-        exportCopyBackendPolicy: SshExportCopyBackendPolicy,
+        exportCopyBackendPolicy: SshExportCopyBackendPolicy?,
         userVerificationPolicy: SshUserVerificationPolicy,
     ): SshKeyStorageResult {
         val pair = when (algorithm) {
+            SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> SshHybridKey.generate(BOUNCY_CASTLE)
             SshKeyAlgorithm.SSH_ED25519 ->
                 KeyPairGenerator.getInstance("Ed25519", BOUNCY_CASTLE).generateKeyPair()
             SshKeyAlgorithm.SSH_RSA -> KeyPairGenerator.getInstance("RSA").run {
@@ -1071,6 +1080,42 @@ class SshKeyProviderStore internal constructor(
         try {
             selfTestSoftware(privateKey, publicKey, algorithm)
             beginLifecycle(keyId, alias, createdAt)
+
+            fun provisionWrappedKey(): SshKeyStorageResult {
+                val attemptWrappedStrongBox = wrappedOperationalVault.shouldAttemptStrongBox()
+                val provisioning = PendingSshKeyProvisioning(
+                    record = PendingSshKeyRecord(
+                        providerKeyId = keyId,
+                        publicBlob = publicBlob.copyOf(),
+                        publicHash = hash,
+                        algorithm = algorithm,
+                        displayName = displayName,
+                        origin = origin,
+                        operationalProvider = SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED,
+                        operationalSecurityLevel = if (attemptWrappedStrongBox) {
+                            SshStorageSecurityLevel.STRONGBOX
+                        } else {
+                            SshStorageSecurityLevel.TRUSTED_ENVIRONMENT
+                        },
+                        operationalStrongBoxAttempted = attemptWrappedStrongBox,
+                        operationalStrongBoxFallback = false,
+                        userVerificationPolicy = userVerificationPolicy,
+                        keyAlias = alias,
+                        createdAt = createdAt,
+                        expiresAt = expiresAt,
+                    ),
+                    privateKeyPkcs8 = encoded,
+                    sourcePublicKey = publicKey,
+                    exportCopyBackendPolicy = exportCopyBackendPolicy,
+                    rsaKeySizeBits = DEFAULT_RSA_KEY_SIZE_BITS,
+                )
+                return prepareWrappedOperationalEncryption(provisioning, attemptWrappedStrongBox)
+            }
+
+            if (algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519) {
+                require(origin == SshKeyOrigin.GENERATED && exportCopyBackendPolicy == null)
+                return provisionWrappedKey()
+            }
             val strongBoxAttempted = shouldAttemptOperationalStrongBox(algorithm)
             var strongBoxFallback = false
             val securityLevel = try {
@@ -1101,34 +1146,7 @@ class SshKeyProviderStore internal constructor(
                     SshKeyStoragePolicy.shouldUseWrappedOperationalFallback(algorithm)
                 ) {
                     deleteAndroidKeyStoreAlias(alias)
-                    val attemptWrappedStrongBox = wrappedOperationalVault.shouldAttemptStrongBox()
-                    val provisioning = PendingSshKeyProvisioning(
-                        record = PendingSshKeyRecord(
-                            providerKeyId = keyId,
-                            publicBlob = publicBlob.copyOf(),
-                            publicHash = hash,
-                            algorithm = algorithm,
-                            displayName = displayName,
-                            origin = origin,
-                            operationalProvider = SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED,
-                            operationalSecurityLevel = if (attemptWrappedStrongBox) {
-                                SshStorageSecurityLevel.STRONGBOX
-                            } else {
-                                SshStorageSecurityLevel.TRUSTED_ENVIRONMENT
-                            },
-                            operationalStrongBoxAttempted = attemptWrappedStrongBox,
-                            operationalStrongBoxFallback = false,
-                            userVerificationPolicy = userVerificationPolicy,
-                            keyAlias = alias,
-                            createdAt = createdAt,
-                            expiresAt = expiresAt,
-                        ),
-                        privateKeyPkcs8 = encoded,
-                        sourcePublicKey = publicKey,
-                        exportCopyBackendPolicy = exportCopyBackendPolicy,
-                        rsaKeySizeBits = DEFAULT_RSA_KEY_SIZE_BITS,
-                    )
-                    return prepareWrappedOperationalEncryption(provisioning, attemptWrappedStrongBox)
+                    return provisionWrappedKey()
                 } else {
                     throw failure
                 }
@@ -1828,6 +1846,7 @@ class SshKeyProviderStore internal constructor(
                     setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
                 }
                 SshKeyAlgorithm.ECDSA_NISTP256 -> setDigests(KeyProperties.DIGEST_SHA256)
+                SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> error("Hybrid SSH keys require wrapped storage")
                 SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
                     error("WebAuthn SSH keys cannot be installed in Android Keystore")
             }
@@ -1856,6 +1875,7 @@ class SshKeyProviderStore internal constructor(
                 SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
                 SshKeyAlgorithm.SSH_RSA -> "SHA256withRSA"
                 SshKeyAlgorithm.ECDSA_NISTP256 -> "SHA256withECDSA"
+                SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> error("Hybrid SSH keys require wrapped storage")
                 SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
                     error("WebAuthn SSH keys cannot use Android Keystore certificates")
             },
@@ -1981,12 +2001,15 @@ class SshKeyProviderStore internal constructor(
         require(name.isNotEmpty() && name.encodeToByteArray().size <= SshAgentLimits.MAX_DISPLAY_NAME_UTF8_BYTES) {
             "key name is outside the allowed bounds"
         }
-        val isWebAuthn = readableDatabase.rawQuery(
-            "SELECT 1 FROM ssh_webauthn_credentials WHERE provider_key_id=?",
+        val requiresApproval = readableDatabase.rawQuery(
+            "SELECT algorithm FROM ssh_keys WHERE provider_key_id=?",
             arrayOf(providerKeyId),
-        ).use { it.moveToFirst() }
-        require(!isWebAuthn || approvalPolicy == SshApprovalPolicy.ALWAYS_ASK) {
-            "WebAuthn SSH keys cannot allow remembered authorization"
+        ).use {
+            it.moveToFirst() && SshKeyAlgorithm.valueOf(it.getString(0)) in
+                setOf(SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256, SshKeyAlgorithm.SSH_MLDSA44_ED25519)
+        }
+        require(!requiresApproval || approvalPolicy == SshApprovalPolicy.ALWAYS_ASK) {
+            "This SSH key requires approval for every request"
         }
         val database = writableDatabase
         database.beginTransaction()
@@ -2235,7 +2258,7 @@ class SshKeyProviderStore internal constructor(
                         signature = null,
                         cipher = unwrap.cipher,
                         method = method,
-                        operation = PreparedSignatureOperation.Wrapped(unwrap),
+                        operation = PreparedSignatureOperation.Wrapped(unwrap, material.algorithm),
                     )
                 }
                 SshOperationalKeyProvider.CREDENTIAL_MANAGER_WEBAUTHN,
@@ -2294,10 +2317,7 @@ class SshKeyProviderStore internal constructor(
                         operation.unwrap,
                         requireNotNull(authenticatedCipher),
                     ).use { privateBytes ->
-                        val privateKey = softwarePrivateKey(
-                            SshKeyAlgorithm.SSH_ED25519,
-                            privateBytes.bytes,
-                        )
+                        val privateKey = softwarePrivateKey(operation.algorithm, privateBytes.bytes)
                         signSoftwareRaw(prepared.method, privateKey, request.data)
                     }
                 }
@@ -3631,6 +3651,7 @@ class SshKeyProviderStore internal constructor(
                     setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
                     setDigests(KeyProperties.DIGEST_SHA256)
                 }
+                SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> error("Hybrid SSH keys require wrapped storage")
                 SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
                     error("WebAuthn SSH keys cannot be generated in Android Keystore")
             }
@@ -3716,13 +3737,13 @@ class SshKeyProviderStore internal constructor(
 
     private fun selfTestSoftware(privateKey: PrivateKey, publicKey: PublicKey, algorithm: SshKeyAlgorithm) {
         val data = ByteArray(32).also(RANDOM::nextBytes)
-        val signer = if (algorithm == SshKeyAlgorithm.SSH_ED25519) {
+        val signer = if (algorithm.requiresSoftwareProvider()) {
             Signature.getInstance(algorithm.selfTestSignatureAlgorithm(), BOUNCY_CASTLE)
         } else {
             Signature.getInstance(algorithm.selfTestSignatureAlgorithm())
         }
         val signature = signer.run {
-            initSign(privateKey)
+            if (algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519) initSign(privateKey, RANDOM) else initSign(privateKey)
             update(data)
             sign()
         }
@@ -3746,7 +3767,7 @@ class SshKeyProviderStore internal constructor(
         } else {
             publicKey
         }
-        val verifier = if (algorithm == SshKeyAlgorithm.SSH_ED25519) {
+        val verifier = if (algorithm.requiresSoftwareProvider()) {
             Signature.getInstance(algorithm.selfTestSignatureAlgorithm(), BOUNCY_CASTLE)
         } else {
             Signature.getInstance(algorithm.selfTestSignatureAlgorithm())
@@ -3795,6 +3816,7 @@ class SshKeyProviderStore internal constructor(
             SshKeyAlgorithm.SSH_ED25519 -> setOf(KeyProperties.DIGEST_NONE)
             SshKeyAlgorithm.SSH_RSA -> setOf(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA512)
             SshKeyAlgorithm.ECDSA_NISTP256 -> setOf(KeyProperties.DIGEST_SHA256)
+            SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> error("Hybrid SSH keys require wrapped storage")
             SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
                 error("WebAuthn SSH keys have no Android Keystore KeyInfo")
         }
@@ -3891,8 +3913,8 @@ class SshKeyProviderStore internal constructor(
 
     private fun StoredKeyMaterial.prepareWrappedUnwrap(): PreparedWrappedOperationalUnwrap {
         check(provider == SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED)
-        check(algorithm == SshKeyAlgorithm.SSH_ED25519) {
-            "Only Ed25519 may use the wrapped SSH operational provider"
+        check(algorithm.requiresSoftwareProvider()) {
+            "Unsupported wrapped SSH key algorithm"
         }
         return wrappedOperationalVault.prepareUnwrap(
             alias = keyAlias,
@@ -3926,6 +3948,7 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshKeyType.toProtocol(): SshKeyAlgorithm = when (this) {
         SshKeyType.ED25519 -> SshKeyAlgorithm.SSH_ED25519
+        SshKeyType.MLDSA44_ED25519 -> SshKeyAlgorithm.SSH_MLDSA44_ED25519
         SshKeyType.RSA -> SshKeyAlgorithm.SSH_RSA
         SshKeyType.ECDSA_NISTP256 -> SshKeyAlgorithm.ECDSA_NISTP256
         SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256 -> SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256
@@ -3933,14 +3956,18 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshKeyAlgorithm.toKeyFactory(): String = when (this) {
         SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
+        SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> SshSignatureMethod.MLDSA44_ED25519.jcaName
         SshKeyAlgorithm.SSH_RSA -> "RSA"
         SshKeyAlgorithm.ECDSA_NISTP256 -> "EC"
         SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
             error("WebAuthn SSH keys have no exportable private-key factory")
     }
 
+    private fun SshKeyAlgorithm.requiresSoftwareProvider(): Boolean =
+        this == SshKeyAlgorithm.SSH_ED25519 || this == SshKeyAlgorithm.SSH_MLDSA44_ED25519
+
     private fun softwarePrivateKey(algorithm: SshKeyAlgorithm, encoded: ByteArray): PrivateKey {
-        val factory = if (algorithm == SshKeyAlgorithm.SSH_ED25519) {
+        val factory = if (algorithm.requiresSoftwareProvider()) {
             KeyFactory.getInstance(algorithm.toKeyFactory(), BOUNCY_CASTLE)
         } else {
             KeyFactory.getInstance(algorithm.toKeyFactory())
@@ -3965,13 +3992,13 @@ class SshKeyProviderStore internal constructor(
         privateKey: PrivateKey,
         data: ByteArray,
     ): ByteArray {
-        val signature = if (method == SshSignatureMethod.ED25519) {
+        val signature = if (method == SshSignatureMethod.ED25519 || method == SshSignatureMethod.MLDSA44_ED25519) {
             Signature.getInstance(method.jcaName, BOUNCY_CASTLE)
         } else {
             Signature.getInstance(method.jcaName)
         }
         return signature.run {
-            initSign(privateKey)
+            if (method == SshSignatureMethod.MLDSA44_ED25519) initSign(privateKey, RANDOM) else initSign(privateKey)
             update(data)
             sign()
         }
@@ -3979,6 +4006,7 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshKeyAlgorithm.selfTestSignatureAlgorithm(): String = when (this) {
         SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
+        SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> SshSignatureMethod.MLDSA44_ED25519.jcaName
         SshKeyAlgorithm.SSH_RSA -> "SHA256withRSA"
         SshKeyAlgorithm.ECDSA_NISTP256 -> "SHA256withECDSA"
         SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
@@ -3987,6 +4015,7 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshKeyAlgorithm.keyStoreAlgorithm(): String = when (this) {
         SshKeyAlgorithm.SSH_ED25519 -> KeyProperties.KEY_ALGORITHM_EC
+        SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> error("Hybrid SSH keys require wrapped storage")
         SshKeyAlgorithm.SSH_RSA -> KeyProperties.KEY_ALGORITHM_RSA
         SshKeyAlgorithm.ECDSA_NISTP256 -> KeyProperties.KEY_ALGORITHM_EC
         SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
@@ -3995,6 +4024,7 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshKeyAlgorithm.toCoreType(): SshKeyType = when (this) {
         SshKeyAlgorithm.SSH_ED25519 -> SshKeyType.ED25519
+        SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> SshKeyType.MLDSA44_ED25519
         SshKeyAlgorithm.SSH_RSA -> SshKeyType.RSA
         SshKeyAlgorithm.ECDSA_NISTP256 -> SshKeyType.ECDSA_NISTP256
         SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 -> SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256
@@ -4002,6 +4032,7 @@ class SshKeyProviderStore internal constructor(
 
     private fun SshSignatureMethod.toProtocol(): SshSignatureAlgorithm = when (this) {
         SshSignatureMethod.ED25519 -> SshSignatureAlgorithm.SSH_ED25519
+        SshSignatureMethod.MLDSA44_ED25519 -> SshSignatureAlgorithm.SSH_MLDSA44_ED25519
         SshSignatureMethod.RSA_SHA2_256 -> SshSignatureAlgorithm.RSA_SHA2_256
         SshSignatureMethod.RSA_SHA2_512 -> SshSignatureAlgorithm.RSA_SHA2_512
         SshSignatureMethod.ECDSA_NISTP256 -> SshSignatureAlgorithm.ECDSA_NISTP256

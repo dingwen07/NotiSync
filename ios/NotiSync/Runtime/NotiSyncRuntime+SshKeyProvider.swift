@@ -255,12 +255,16 @@ extension NotiSyncRuntime {
         switch algorithm {
         case .p256: managedAlgorithm = .ecdsaNistP256
         case .ed25519: managedAlgorithm = .ed25519
+        case .mlDsa44Ed25519: managedAlgorithm = .mlDsa44Ed25519
         case .rsa: managedAlgorithm = .rsa
         }
         let material = try await Task.detached(priority: .userInitiated) {
             try SshManagedKeyProvider.generate(algorithm: managedAlgorithm, rsaBits: rsaBits)
         }.value
-        try persistManagedSshKey(material, displayName: name, origin: .GENERATED)
+        try persistManagedSshKey(
+            material, displayName: name, origin: .GENERATED,
+            approvalPolicy: managedAlgorithm == .mlDsa44Ed25519 ? .ALWAYS_ASK : .ALLOW_REMEMBER
+        )
         bumpSshKeyProviderRevision()
         await broadcastSshSnapshot()
     }
@@ -714,6 +718,17 @@ extension NotiSyncRuntime {
 
         let expectedAlgorithm: SshSignatureAlgorithm
         switch SshKeyAlgorithm(rawValue: key.algorithm) {
+        case .SSH_MLDSA44_ED25519:
+            guard flags == 0 else {
+                try await failSshSign(request, code: .UNSUPPORTED_FLAGS)
+                return false
+            }
+            guard request.confirmationRequired, matchedAuthorization == nil,
+                  key.approvalPolicy == SshApprovalPolicy.ALWAYS_ASK.rawValue else {
+                try await failSshSign(request, code: .UNSUPPORTED_ALGORITHM)
+                return false
+            }
+            expectedAlgorithm = .SSH_MLDSA44_ED25519
         case .SSH_ED25519:
             guard flags == 0 else {
                 try await failSshSign(request, code: .UNSUPPORTED_FLAGS)

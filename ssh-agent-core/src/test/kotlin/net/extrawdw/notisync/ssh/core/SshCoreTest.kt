@@ -52,6 +52,41 @@ class SshCoreTest {
     }
 
     @Test
+    fun hybridWireFormatsAreStrictAndCannotBeAddedAsPrivateIdentities() {
+        val type = SshKeyType.MLDSA44_ED25519
+        val method = SshSignatureMethod.MLDSA44_ED25519
+        val name = "ssh-mldsa44-ed25519"
+        val obsolete = "$name@openssh.com"
+        assertEquals(name, type.wireName)
+        assertEquals(name, method.wireName)
+        assertEquals(method, SshSignatureVerifier.methodFor(type, 0))
+        for (flags in listOf(1L, 2L, 4L, 6L, 0xffff_ffffL)) {
+            assertThrows(SshWireException::class.java) { SshSignatureVerifier.methodFor(type, flags) }
+        }
+        fun blob(bytes: ByteArray, algorithm: String = name) =
+            SshWireWriter().writeUtf8(algorithm).writeString(bytes).toByteArray()
+
+        val edBytes = SshPublicKeyCodec.encode(ed25519.public).takeLast(32).toByteArray()
+        val raw = ByteArray(1312) + edBytes
+        val publicKey = blob(raw)
+        assertEquals(type, SshPublicKeyCodec.decode(publicKey).type)
+        for (bad in listOf(
+            blob(raw.copyOf(1343)), blob(raw.copyOf(1345)), blob(ByteArray(1344)),
+            publicKey + 0, blob(raw, obsolete), blob(edBytes),
+        )) {
+            assertThrows(SshWireException::class.java) { SshPublicKeyCodec.decode(bad) }
+        }
+        assertThrows(SshWireException::class.java) { AgentAddIdentityParser.parse(publicKey, false) }
+
+        for (size in listOf(64, 2420, 2483, 2485)) {
+            assertThrows(SshWireException::class.java) { SshSignatureCodec.decode(blob(ByteArray(size))) }
+            assertThrows(SshWireException::class.java) { SshSignatureCodec.encode(method, ByteArray(size)) }
+        }
+        assertThrows(SshWireException::class.java) { SshSignatureCodec.decode(blob(ByteArray(2484), obsolete)) }
+        assertThrows(SshWireException::class.java) { SshSignatureCodec.decode(blob(ByteArray(2484)) + 0) }
+    }
+
+    @Test
     fun agentMessageCodecParsesSignAndBuildsResponses() {
         val keyBlob = SshPublicKeyCodec.encode(ed25519.public)
         val requestBody = SshWireWriter()

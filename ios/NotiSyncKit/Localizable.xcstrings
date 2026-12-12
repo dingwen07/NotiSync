@@ -3847,6 +3847,23 @@
         }
       }
     },
+    "Hybrid keys require approval for every signature." : {
+      "comment" : "Manual review policy for hybrid SSH keys.",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "混合密钥每次签名都需要批准。"
+          }
+        },
+        "zh-Hant-TW" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "混合金鑰每次簽章都需核准。"
+          }
+        }
+      }
+    },
     "hotspot.activity.failed" : {
       "localizations" : {
         "en" : {
@@ -12583,6 +12600,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "使用現有通行金鑰"
+          }
+        }
+      }
+    },
+    "Use a compatible client and server such as OpenSSH 10.6. Hybrid keys require approval for every signature." : {
+      "comment" : "Compatibility and approval requirements for hybrid SSH key generation.",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请使用兼容的客户端和服务器，例如 OpenSSH 10.6。混合密钥每次签名都需要批准。"
+          }
+        },
+        "zh-Hant-TW" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請使用相容的用戶端與伺服器，例如 OpenSSH 10.6。混合金鑰每次簽章都需核准。"
           }
         }
       }
