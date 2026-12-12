@@ -79,7 +79,7 @@ class IosBridgeManager(
     private val renderLocal: (CapturedNotification, RenderPhase) -> Unit,
     private val clearLocal: (ClientId, String) -> Unit,
     /** Broadcast a dismissal to the mesh ([MirrorEngine.sourceRemoved]). */
-    private val dismissMesh: suspend (String) -> Unit,
+    private val dismissMesh: suspend (String, Long) -> Unit,
 ) {
     private val adapter =
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -923,7 +923,7 @@ class IosBridgeManager(
             val notif = event.publish(prepared) { ordered ->
                 if (client !== c) return@publish
                 // Never park or replay a dismissal for a live call. ANCS NEGATIVE would end it.
-                if (session[event.uid]?.liveCall == true) {
+                if (!ordered.canSyncDismissal) {
                     keyToContent.remove(ordered.sourceKey)
                 } else {
                     keyToContent[ordered.sourceKey] = contentKey
@@ -956,16 +956,16 @@ class IosBridgeManager(
 
     private fun onRemoved(session: AncsSession, uid: Int, removed: AncsSession.Active) {
         val key = removed.key
-        Log.i(TAG, "ANCS removed uid=$uid key=$key liveCall=${removed.liveCall}")
+        Log.i(TAG, "ANCS removed uid=$uid key=$key canSyncDismissal=${removed.canSyncDismissal}")
         keyToContent.remove(key)
         clearLocal(clientId, key)
         // The mesh already knows about removals confirming our own dismiss-through.
-        if (!session.selfCleared.remove(uid)) scope.launch { runCatching { dismissMesh(key) } }
+        if (!session.selfCleared.remove(uid)) scope.launch { runCatching { dismissMesh(key, removed.postTime) } }
     }
 
     private suspend fun clearOnIphone(c: IosGattClient, session: AncsSession, uid: Int, sourceKey: String) {
         val active = session[uid] ?: return
-        if (client !== c || active.key != sourceKey || active.liveCall) return
+        if (client !== c || active.key != sourceKey || !active.canSyncDismissal) return
         session.selfCleared.add(uid)
         if (!runCatching { c.performAction(uid, Ancs.ACTION_NEGATIVE) }.getOrDefault(false)) {
             session.selfCleared.remove(uid)

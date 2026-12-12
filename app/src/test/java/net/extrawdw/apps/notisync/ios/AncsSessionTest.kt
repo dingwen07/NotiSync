@@ -43,9 +43,9 @@ class AncsSessionTest {
         latest.publish(map(record)) {}
         latest.finish()
         val removal = session.begin(42)
-        var removed = false
-        removal.remove { removed = it.liveCall }
-        assertTrue(removed)
+        var removed: AncsSession.Active? = null
+        removal.remove { removed = it }
+        assertEquals(false, removed?.canSyncDismissal)
         assertNull(session[42])
         assertTrue(other.isCurrent())
     }

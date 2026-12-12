@@ -88,7 +88,6 @@ import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.OriginalActionPerformer
 import net.extrawdw.apps.notisync.domain.OriginalCanceler
 import net.extrawdw.apps.notisync.domain.isFreshCall
-import net.extrawdw.apps.notisync.domain.isRingingCall
 import net.extrawdw.apps.notisync.foundation.FoundationEngine
 import net.extrawdw.notisync.peer.foundation.RotationManager
 import net.extrawdw.notisync.peer.foundation.TrustPeerDirectory

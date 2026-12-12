@@ -29,6 +29,21 @@ class CallMirrorPolicyTest {
     )
 
     @Test
+    fun onlyClearableNonLiveCapturesAllowDismissalSync() {
+        assertTrue(capture().canSyncDismissal)
+        assertFalse(capture().copy(isClearable = false).canSyncDismissal)
+        for (type in CallType.entries) {
+            assertFalse(capture(callType = type).canSyncDismissal)
+        }
+        val android = capture(category = MirrorCategory.CALL)
+        assertFalse(android.canSyncDismissal)
+        assertFalse(android.copy(isForegroundService = true).canSyncDismissal)
+        val ancs = android.copy(originPlatform = OriginPlatform.IOS_ANCS)
+        assertTrue(ancs.canSyncDismissal)
+        assertFalse(ancs.copy(callType = CallType.ONGOING, quietDelivery = true).canSyncDismissal)
+    }
+
+    @Test
     fun callStyleTypeDecidesRinging() {
         assertTrue(capture(callType = CallType.INCOMING).isRingingCall())
         assertTrue(capture(callType = CallType.SCREENING).isRingingCall())

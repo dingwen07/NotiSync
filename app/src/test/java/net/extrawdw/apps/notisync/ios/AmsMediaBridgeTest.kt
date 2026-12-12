@@ -13,6 +13,7 @@ class AmsMediaBridgeTest {
     fun stampsOnceForBothLocalAndMeshSinksAndMarksOnlySubsequentUpdatesSilent() = runTest {
         val posts = mutableListOf<CapturedNotification>()
         val updates = mutableListOf<CapturedNotification>()
+        val removals = mutableListOf<Pair<String, Long>>()
         var quiet = true
         val local = mutableListOf<CapturedNotification>()
         val bridge = AmsMediaBridge(
@@ -34,7 +35,7 @@ class AmsMediaBridgeTest {
             clearLocal = { _, _ -> },
             captureToMesh = { posts.add(it); 1 },
             sendQuietToMesh = { updates.add(it); 1 },
-            dismissMesh = {},
+            dismissMesh = { key, time -> removals.add(key to time) },
             now = { testScheduler.currentTime },
         )
 
@@ -48,5 +49,8 @@ class AmsMediaBridgeTest {
         assertEquals(local.last().copy(silentUpdate = true), updates.single())
         assertEquals(false, posts.single().silentUpdate)
         assertEquals(true, updates.single().silentUpdate)
+        bridge.onGone()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(local.last().sourceKey to local.last().postTime), removals)
     }
 }

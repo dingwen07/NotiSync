@@ -310,7 +310,7 @@ extension NotiSyncRuntime {
             existing.receivedAt = .now
             searchIndex.touch(messageId: messageId, receivedAt: existing.receivedAt)
             existing.deliveryMode = deliveryMode
-            existing.isClearable = n.isClearable
+            if let isClearable = n.isClearable { existing.isClearable = isClearable }
             if existing.originPlatform == nil {
                 existing.originPlatform = n.originPlatform.rawValue
             }

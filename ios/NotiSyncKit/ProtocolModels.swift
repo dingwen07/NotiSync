@@ -251,7 +251,9 @@ nonisolated struct CapturedNotification: Sendable {
     var groupKey: String?
     var isGroupSummary: Bool = false
     var isOngoing: Bool = false
-    var isClearable: Bool = true
+    /// Effective permission to sync a dismissal, including the shared live-call guard.
+    /// Only older notification-extension handoffs lack this information.
+    var isClearable: Bool? = true
     var sensitiveRedacted: Bool = false
     var channelId: String?
     var channelName: String?

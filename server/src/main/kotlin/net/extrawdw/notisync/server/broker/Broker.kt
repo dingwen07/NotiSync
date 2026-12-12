@@ -340,9 +340,9 @@ class Broker(
         acceptedAt: Long,
     ): PushPayload {
         val b64env = b64.encodeToString(envelopeBytes)
-        // "mtyp" carries the E2E message type (broker-visible on the envelope) for APNs delivery-class and
-        // recipient-side dispatch. APNs alerts for NOTIFICATION or any signed HIGH urgency override;
-        // FCM/Android ignores mtyp. "pnc" (NOTIFICATION only, when > 0) is the pending-DISMISSAL count
+        // Urgency selects APNs alert (HIGH) or background (NORMAL). "mtyp" determines the HIGH
+        // fallback category and recipient-side dispatch. FCM/Android ignores it.
+        // "pnc" (NOTIFICATION only, when > 0) is the pending-DISMISSAL count
         // computed in [send]; capped so the value can't grow the payload past its accounted overhead.
         val base = buildMap {
             put("mtyp", messageType.name)

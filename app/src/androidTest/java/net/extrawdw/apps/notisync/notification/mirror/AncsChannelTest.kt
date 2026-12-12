@@ -322,6 +322,40 @@ class AncsChannelTest {
     }
 
     @Test
+    fun pendingSwipeKeepsItsPermissionWhenTheKeyIsReposted() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets))
+        val tag = RemoteNotificationPoster.tagOf(bridge, phone.sourceKey)
+        val start = System.currentTimeMillis()
+        suspend fun post(item: CapturedNotification): Notification {
+            poster.render(item, silent = true)
+            fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }?.notification
+            withTimeout(5_000) { while (row()?.`when` != item.postTime) delay(25) }
+            // Keep the pending delete callback while the row is gone. Posting the replacement as a
+            // new row also avoids Android rate-limiting rapid updates in a busy instrumentation suite.
+            val posted = requireNotNull(row())
+            manager.cancel(tag, tag.hashCode())
+            withTimeout(5_000) { while (row() != null) delay(25) }
+            return posted
+        }
+        try {
+            val protected = post(phone.copy(postTime = start, isClearable = false))
+            val ordinary = post(phone.copy(postTime = start + 1))
+            val edited = post(phone.copy(postTime = start + 2, text = "New text"))
+            assertTrue(!protected.isMirrorClearable() && ordinary.isMirrorClearable())
+            assertNotEquals(protected.deleteIntent, ordinary.deleteIntent)
+            assertEquals(ordinary.deleteIntent, edited.deleteIntent)
+        } finally {
+            poster.clear(bridge, phone.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun artworkAfterSystemRemovalDoesNotRestoreAnOrdinaryRow() = runBlocking {
         InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
             context.packageName, Manifest.permission.POST_NOTIFICATIONS,
@@ -368,6 +402,35 @@ class AncsChannelTest {
             }
         } finally {
             poster.clear(bridge, phone.sourceKey)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun replacingMediaWithAnOrdinaryRowReleasesOnlyTheSession() = runBlocking {
+        InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+            context.packageName, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val dir = File(context.cacheDir, bridge.value)
+        val assets = AssetCache(dir)
+        val sessions = MirrorMediaSessions(context) { _, _, _, _, _, _ -> }
+        val poster = RemoteNotificationPoster(context, assets, IconResolver(context, assets), mediaSessions = sessions)
+        val media = phone.copy(style = NotificationStyle.MEDIA, postTime = System.currentTimeMillis(), title = "Track")
+        val replacement = phone.copy(postTime = media.postTime + 1, title = "Message")
+        val tag = RemoteNotificationPoster.tagOf(bridge, media.sourceKey)
+        fun row() = manager.activeNotifications.firstOrNull { it.tag == tag }?.notification
+        val lifecycle = MirrorLifecycle(poster, QuietHoursPolicy())
+        try {
+            lifecycle.renderLocal(media, RenderPhase.INITIAL)
+            withTimeout(5_000) { while (row() == null) delay(25) }
+            assertNotNull(sessions.refreshArtwork(tag, media, null))
+            lifecycle.renderLocal(replacement, RenderPhase.UPDATE)
+            withTimeout(5_000) { while (row()?.`when` != replacement.postTime) delay(25) }
+            assertNull(sessions.refreshArtwork(tag, media, null))
+            assertTrue(poster.postedExpirations().none { it.client == bridge })
+            assertEquals("Message", requireNotNull(row()).extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        } finally {
+            lifecycle.clearLocal(bridge, media.sourceKey)
             dir.deleteRecursively()
         }
     }

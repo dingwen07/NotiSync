@@ -659,7 +659,7 @@ nonisolated enum KMPProtocolBridge {
             groupKey: value.groupKey,
             isGroupSummary: value.isGroupSummary,
             isOngoing: value.isOngoing,
-            isClearable: value.isClearable,
+            isClearable: value.canSyncDismissal,
             sensitiveRedacted: value.sensitiveRedacted,
             channelId: value.channelId,
             channelName: value.channelName,

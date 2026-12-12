@@ -58,10 +58,8 @@ import net.extrawdw.apps.notisync.domain.MirrorExpiry
 import net.extrawdw.apps.notisync.domain.MirrorRenderer
 import net.extrawdw.apps.notisync.domain.ONGOING_IDLE_MS
 import net.extrawdw.apps.notisync.domain.RenderPhase
-import net.extrawdw.apps.notisync.domain.isAnsweredCall
 import net.extrawdw.apps.notisync.domain.isFreshCall
 import net.extrawdw.apps.notisync.domain.isCallCapture
-import net.extrawdw.apps.notisync.domain.isRingingCall
 import net.extrawdw.apps.notisync.domain.isMediaPlaybackStyle
 import net.extrawdw.apps.notisync.screen.AndroidScreenMirrorActivity
 import net.extrawdw.notisync.protocol.CapturedNotification
@@ -441,6 +439,12 @@ class RemoteNotificationPoster(
      *  still alerts. Never lower a channel's importance to mute one post (see MirrorChannels.ensure). Source
      *  update alerting is carried by raw [CapturedNotification.onlyAlertOnce] plus group-summary alert behavior. */
     override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
+        // A key can switch from a player to an ordinary row. Retire its controls independently of
+        // notification visibility and leave the replacement notification in place.
+        val artwork = phase == RenderPhase.ENRICH || phase == RenderPhase.ICON_UPGRADE
+        if (!artwork && !notif.isMediaPlaybackStyle()) {
+            mediaSessions?.release(tagOf(notif.sourceClientId, notif.sourceKey))
+        }
         // No POST_NOTIFICATIONS → notify() is a silent no-op (and throws SecurityException on some
         // OEMs); skip the channel/shortcut/asset work entirely rather than build a notification we
         // can't post. Mirrors the guard in AppGraph.onTrustPrompt.
@@ -456,7 +460,6 @@ class RemoteNotificationPoster(
             // (time-until-enriched), so it MUST be segmented by phase; cross-device clock skew makes it a
             // distribution signal, not an exact per-event value.
             span.metric("latency_ms", (System.currentTimeMillis() - notif.postTime).coerceAtLeast(0))
-            val artwork = phase == RenderPhase.ENRICH || phase == RenderPhase.ICON_UPGRADE
             val ringingUpdate = notif.isRingingCall() && (artwork || phase == RenderPhase.UPDATE)
             // The OS can remove a row independently (swipe, timeout or channel changes). Check before
             // touching shortcuts, PendingIntents, the call screen or media sessions, even for plain rows.
@@ -557,7 +560,7 @@ class RemoteNotificationPoster(
         // Android can make an ongoing CallStyle row impossible to swipe. Keep the native style
         // and the explicit call controls, but let the user remove the local copy independently.
         val ongoing = notif.isOngoing && !notif.isCallCapture() && !notif.isMediaPlaybackStyle()
-        val syncDismissal = notif.isClearable && !ringingCall && !notif.isAnsweredCall()
+        val syncDismissal = notif.canSyncDismissal
         val liveUpdate = notif.liveUpdate
         val nativeLiveProgress = liveUpdate?.progress?.let(::normalizeLiveProgress)
         // A stale ringing call (postTime older than STALE_CALL_RING_MS) still posts, but must not ring or pop
@@ -1482,9 +1485,12 @@ class RemoteNotificationPoster(
     ): PendingIntent {
         val intent = Intent(context, DismissReceiver::class.java).apply {
             action = "net.extrawdw.apps.notisync.DISMISS"
+            // A pending swipe keeps the permission of the row the user saw, even if the key changes
+            // from protected to clearable. Content-only updates can reuse the same PendingIntent.
+            data = "notisync://dismiss/$clearable/${Uri.encode(tagOf(sourceClientId, sourceKey))}".toUri()
             putExtra(DismissReceiver.EXTRA_SOURCE_CLIENT, sourceClientId.value)
             putExtra(DismissReceiver.EXTRA_SOURCE_KEY, sourceKey)
-            // False for an ongoing/non-clearable source: a local swipe of the mirror must not sync back.
+            // False for a live call or non-clearable source: a local swipe of the mirror must not sync back.
             putExtra(DismissReceiver.EXTRA_CLEARABLE, clearable)
         }
         return PendingIntent.getBroadcast(

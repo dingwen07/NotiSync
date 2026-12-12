@@ -478,6 +478,58 @@ class MirrorEngineTest {
     }
 
     @Test
+    fun swipeSyncUsesBothPermissionsAndSurvivesContentChanges() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val keys = newHpke()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, keys.publicKeyset, ownDevice = true)) }
+        val renderer = RecordingRenderer()
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, renderer, transport,
+            quietHours = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS }), now = { 150L })
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        suspend fun swipe(key: String, visible: Boolean, latest: Boolean, hidden: Boolean) {
+            val first = sampleNotif(peer.clientId).copy(sourceKey = key, isClearable = visible, postTime = 100L)
+            deliver(first)
+            deliver(first.copy(postTime = 200L, text = "Updated", isClearable = latest, quietDelivery = hidden))
+            mirror.dismissLocal(peer.clientId, key, syncToMesh = visible)
+        }
+
+        swipe("now-protected", visible = true, latest = false, hidden = true)
+        swipe("was-protected", visible = false, latest = true, hidden = false)
+        assertTrue(transport.sent.isEmpty())
+        swipe("new-text", visible = true, latest = true, hidden = false)
+        swipe("quiet-text", visible = true, latest = true, hidden = true)
+        assertEquals(4, renderer.cleared.size)
+        assertEquals(6, renderer.renders)
+        assertEquals(listOf("new-text", "quiet-text").map { DismissEvent(peer.clientId, it, 200L) },
+            transport.sent.map { (envelope, _) ->
+                ProtocolCodec.decodeFromCbor<DismissEvent>(EnvelopeCrypto.open(envelope, peer.clientId, keys.privateKeyset))
+            })
+    }
+
+    @Test
+    fun sourceRemovalCoversTheLastBridgedPostEvenWhenThePhoneClockIsAhead() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val keys = newHpke()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, keys.publicKeyset, ownDevice = true)) }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport, now = { 1_000L })
+        val key = iosNotif(me.clientId).sourceKey
+        mirror.sourceRemoved(key, 2_001L)
+        mirror.sourceRemoved(key, 500L)
+        assertEquals(listOf(2_001L, 1_000L), transport.sent.map { (envelope, _) ->
+            ProtocolCodec.decodeFromCbor<DismissEvent>(
+                EnvelopeCrypto.open(envelope, peer.clientId, keys.privateKeyset),
+            ).dismissedAt
+        })
+    }
+
+    @Test
     fun suppressedMediaClearsLiveControlsAndAllowsLaterPlayback() {
         val me = newSigner()
         val peer = newSigner()

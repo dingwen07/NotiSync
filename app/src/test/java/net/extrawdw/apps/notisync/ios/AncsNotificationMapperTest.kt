@@ -136,6 +136,7 @@ class AncsNotificationMapperTest {
         // A missed call shares MirrorCategory.CALL but must NOT ring — no callType, so the receiver mirrors it
         // as an ordinary notification instead of a ringing incoming call.
         val notif = mapWithFlags(0, categoryId = Ancs.CAT_MISSED_CALL)
+        assertTrue(notif.canSyncDismissal)
         assertEquals(MirrorCategory.CALL, notif.category)
         assertNull(notif.callType)
     }
@@ -143,6 +144,7 @@ class AncsNotificationMapperTest {
     @Test
     fun map_voicemail_isCallCategoryButNeverRings() {
         val notif = mapWithFlags(0, categoryId = Ancs.CAT_VOICEMAIL)
+        assertTrue(notif.canSyncDismissal)
         assertEquals(MirrorCategory.CALL, notif.category)
         assertNull(notif.callType)
     }

@@ -684,93 +684,6 @@ nonisolated enum MessageDedupStore {
     }
 }
 
-/// Codable mirror of a `PrivateAssetRef` (the CBOR DTO isn't `Codable`). Lets the NSE hand the app the
-/// full reference for a delivered icon so the app can fetch + decrypt it later for the Inbox, and lets the
-/// Inbox row persist that reference to render an Android-origin launcher icon (no public App Store URL).
-nonisolated struct AssetRefSnapshot: Codable, Sendable {
-    var role: String
-    var assetHash: String
-    var mimeType: String
-    var sizeBytes: Int
-    var sourceClientId: String
-    var assetId: String
-    var assetKey: Data
-    var suite: String
-
-    init(_ r: PrivateAssetRef) {
-        role = r.role.rawValue; assetHash = r.assetHash; mimeType = r.mimeType; sizeBytes = r.sizeBytes
-        sourceClientId = r.sourceClientId; assetId = r.assetId; assetKey = r.assetKey; suite = r.suite
-    }
-
-    var ref: PrivateAssetRef {
-        PrivateAssetRef(role: AssetRole(rawValue: role) ?? .APP_ICON, assetHash: assetHash, mimeType: mimeType,
-                        sizeBytes: sizeBytes, sourceClientId: sourceClientId, assetId: assetId,
-                        assetKey: assetKey, suite: suite)
-    }
-}
-
-/// A notification the NSE displayed via the APNs alert path but couldn't add to the SwiftData Inbox (the
-/// store lives in the app sandbox, not the App Group). The NSE acks the relay copy so the app never sees
-/// the message again over WS/drain — without this hand-off the mirror would never reach the Inbox list.
-/// The app drains the queue on foreground and upserts each item (idempotent on `messageId`).
-nonisolated struct PendingInboxItem: Codable, Sendable {
-    var messageId: String
-    var identifier: String
-    var deliveryMode: String
-    var sourceClientId: String
-    var sourceKey: String
-    var packageName: String
-    var iosBundleId: String?
-    var appLabel: String
-    var title: String?
-    var body: String?
-    var subtitle: String?
-    var originDeviceName: String?
-    var originDeviceId: String?
-    var originPlatform: String?
-    var channelId: String?
-    var channelName: String?
-    var category: String
-    var importance: String
-    var postTime: Int64
-    var icon: AssetRefSnapshot?
-
-    init(from n: CapturedNotification, messageId: String, identifier: String, deliveryMode: String) {
-        self.messageId = messageId
-        self.identifier = identifier
-        self.deliveryMode = deliveryMode
-        sourceClientId = n.sourceClientId
-        sourceKey = n.sourceKey
-        packageName = n.packageName
-        iosBundleId = n.iosBundleId
-        appLabel = n.appLabel
-        title = n.title
-        body = n.bigText ?? n.text
-        subtitle = n.subText
-        originDeviceName = n.originDeviceName
-        originDeviceId = n.originDeviceId
-        originPlatform = n.originPlatform.rawValue
-        channelId = n.channelId
-        channelName = n.channelName
-        category = n.category.rawValue
-        importance = n.importance.rawValue
-        postTime = n.postTime
-        icon = (n.appIcon ?? n.largeIcon).map(AssetRefSnapshot.init)
-    }
-
-    /// Rebuild the slice of the captured notification the Inbox upsert needs (icon ref preserved).
-    var capturedNotification: CapturedNotification {
-        CapturedNotification(
-            sourceClientId: sourceClientId, sourceKey: sourceKey, packageName: packageName, appLabel: appLabel,
-            title: title, text: body, subText: subtitle,
-            category: MirrorCategory(rawValue: category) ?? .NONE,
-            importance: MirrorImportance(rawValue: importance) ?? .DEFAULT,
-            postTime: postTime, channelId: channelId, channelName: channelName, appIcon: icon?.ref,
-            originPlatform: originPlatform.flatMap(OriginPlatform.init(rawValue:)) ?? .ANDROID_LOCAL,
-            originDeviceName: originDeviceName, iosBundleId: iosBundleId, originDeviceId: originDeviceId)
-    }
-}
-
 /// Hand-off queue the NSE writes and the app drains (App Group JSON). De-duped on `messageId`.
 nonisolated enum PendingInboxStore {
     private static let name = AppGroupStore.Files.pendingInbox
@@ -871,9 +784,7 @@ nonisolated struct MirrorMapEntry: Codable, Sendable {
     /// How this mirror was actually delivered (e.g. the NSE's "APNs alert"), so the app's Inbox reflects
     /// the real path even though the app process only sees it later via drain/WS. Optional for old entries.
     var deliveryMode: String?
-    /// Whether the source notification was clearable. A swipe of a non-clearable (ongoing) mirror removes
-    /// the local copy but must NOT broadcast a DismissEvent — that would clear the live notification on the
-    /// source. Optional for old entries → treated as clearable. (#14)
+    /// Effective permission to sync a swipe. Old visible mirrors without a flag default to clearable.
     var isClearable: Bool?
 }
 

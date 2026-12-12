@@ -109,10 +109,12 @@ class MirrorMediaSessions(
 
     /** Deactivate and release the session for [tag], clearing its system media card. */
     fun release(tag: String) {
-        main.post {
+        fun releaseOnMain() {
+            val entry = sessions.remove(tag) ?: return
             router?.deactivate(tag)
-            sessions.remove(tag)?.let(::releaseEntry)
+            releaseEntry(entry)
         }
+        if (Looper.myLooper() == main.looper) releaseOnMain() else main.post { releaseOnMain() }
     }
 
     /** Relay an Output Switcher slider move through the same debounced volume path as the system panel. */

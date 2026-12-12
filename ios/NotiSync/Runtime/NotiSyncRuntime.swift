@@ -490,7 +490,7 @@ final class NotiSyncRuntime: NSObject, ObservableObject {
         record(error: error, domain: .apnsRegistration)
     }
 
-    /// Silent background push (DISMISSAL / DATA_SYNC) plus inline notification fallback on legacy brokers.
+    /// Background APNs delivery, including NORMAL notifications, via inline envelope or relay pointer.
     func handleRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
         await bringUpCore()
         if let ct = userInfo["ct"] as? String, let bytes = Data(base64Encoded: ct) {

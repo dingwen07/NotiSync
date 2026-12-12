@@ -145,7 +145,7 @@ final class InboxNotification {
     var localNotificationId: String
     var deliveryMode: String
     var isDismissed: Bool
-    /// Older stores have no flag. A quiet delivery has no Notification Center mirror to consult.
+    /// Permission to sync dismissal, including for Inbox-only posts. Unknown for older rows.
     var isClearable: Bool?
     var iconURL: URL?
     /// SHA-256 of the decrypted launcher icon (Android-origin apps have no public App Store URL); used to

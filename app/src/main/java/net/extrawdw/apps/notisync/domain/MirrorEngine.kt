@@ -20,7 +20,6 @@ import net.extrawdw.notisync.protocol.MediaCommand
 import net.extrawdw.notisync.protocol.AssetSync
 import net.extrawdw.notisync.protocol.AssetSyncItem
 import net.extrawdw.notisync.protocol.AssetSyncKind
-import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.Capability
 import net.extrawdw.notisync.protocol.CapturedNotification
 import net.extrawdw.notisync.protocol.ClientId
@@ -305,18 +304,18 @@ class MirrorEngine(
         return sent
     }
 
-    /** A swipe always clears local surfaces. For ongoing sources it stops there. */
+    /** A swipe always clears local surfaces. Both the swiped row and latest capture must allow sync. */
     suspend fun dismissLocal(sourceClientId: ClientId, sourceKey: String, syncToMesh: Boolean = true) {
-        val event = lifecycle.dismissLocal(sourceClientId, sourceKey)
-        if (!syncToMesh) return
+        val event = lifecycle.dismissLocal(sourceClientId, sourceKey, syncToMesh) ?: return
         if (sourceClientId == channel.clientId) iosOriginCanceler?.cancel(sourceKey)
         broadcastDismissal(event)
     }
 
     /** An original disappeared on this Android device or its paired iPhone. It has already been
      * removed, so never echo this back through an origin canceler or acknowledge it as a received row. */
-    suspend fun sourceRemoved(sourceKey: String) {
-        broadcastDismissal(DismissEvent(channel.clientId, sourceKey, now()))
+    suspend fun sourceRemoved(sourceKey: String, lastPostTime: Long = Long.MIN_VALUE) {
+        // The iPhone clock and ANCS tie-breaking increments can put the last post ahead of ours.
+        broadcastDismissal(DismissEvent(channel.clientId, sourceKey, maxOf(now(), lastPostTime)))
     }
 
     private suspend fun broadcastDismissal(event: DismissEvent) {
@@ -658,25 +657,6 @@ internal fun CapturedNotification.isMediaPlaybackStyle(): Boolean =
 
 internal fun CapturedNotification.isCallCapture(): Boolean =
     category == MirrorCategory.CALL || style == NotificationStyle.CALL || callType != null
-
-internal fun CapturedNotification.isAnsweredCall(): Boolean =
-    callType == CallType.ONGOING ||
-        (callType == null && category == MirrorCategory.CALL &&
-            originPlatform != OriginPlatform.IOS_ANCS && isForegroundService)
-
-/**
- * A RINGING (as opposed to answered/ongoing) incoming call. CallStyle gives the call type directly; a
- * non-CallStyle call (e.g. WhatsApp, `category=call`) is "ringing" when it is NOT a foreground service (the
- * answered call is an FGS). That FGS proxy is Android-only: an ANCS capture is never a foreground service and
- * its CALL category also covers missed calls / voicemail, so the proxy would ring those — an ANCS incoming
- * call is marked [CallType.INCOMING] instead (see AncsNotificationMapper), and the proxy is skipped for its
- * origin. Shared by the render policy (RemoteNotificationPoster: ring + full-screen surface) and [MirrorEngine]
- * (whether a first-applied quiet update must be promoted to an alerting render).
- */
-internal fun CapturedNotification.isRingingCall(): Boolean =
-    callType == CallType.INCOMING || callType == CallType.SCREENING ||
-        (callType == null && category == MirrorCategory.CALL &&
-            originPlatform != OriginPlatform.IOS_ANCS && !isForegroundService)
 
 /**
  * Whether a ringing call is still FRESH enough to alert (ring / launch the call screen). A call notification

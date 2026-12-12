@@ -79,8 +79,13 @@ internal class MirrorLifecycle(
     private data class Key(val client: ClientId, val source: String)
 
     // A new object for every accepted change, even when timestamps tie. Keep no notification content
-    // here. Eviction can only skip a late artwork refresh in production, where the store owns ordering.
-    private class Revision(val postTime: Long?, val dismissedAt: Long? = null)
+    // here. The store owns ordering across restarts. After eviction or restart a swipe falls back
+    // to the permission carried by the displayed notification.
+    private class Revision(
+        val postTime: Long?,
+        val dismissedAt: Long? = null,
+        val canSyncDismissal: Boolean = true,
+    )
     private val revisions = Collections.synchronizedMap(
         object : LinkedHashMap<Key, Revision>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: Map.Entry<Key, Revision>) = size > 256
@@ -167,7 +172,7 @@ internal class MirrorLifecycle(
     }
 
     private fun begin(key: Key, capture: CapturedNotification): CapturedNotification? {
-        revisions[key] = Revision(capture.postTime)
+        revisions[key] = Revision(capture.postTime, canSyncDismissal = capture.canSyncDismissal)
         val local = quietHours.atReceipt(capture)
         if (!quietHours.suppresses(local)) return local
         // A suppressed transition can retire controls without revealing its content or syncing a dismissal.
@@ -212,14 +217,18 @@ internal class MirrorLifecycle(
 
     /** A local swipe also wins over a concurrent repost of the row being dismissed. Clear all of its
      * surfaces together, including a ringer or media session which can outlive the notification itself. */
-    fun dismissLocal(client: ClientId, source: String): DismissEvent {
+    fun dismissLocal(client: ClientId, source: String, syncToMesh: Boolean = true): DismissEvent? {
         val key = Key(client, source)
         synchronized(lock(key)) {
-            val at = maxOf(now(), revisions[key]?.postTime ?: Long.MIN_VALUE)
+            // A quiet update can leave the old row visible. Either row can veto propagation.
+            // Content-only updates under the same key keep the swipe eligible.
+            val latest = revisions[key]
+            val at = maxOf(now(), latest?.postTime ?: Long.MIN_VALUE)
             acks?.onDismissed(client, source)
             recordDismissal(key, at)
             track(key, null)
             renderer.clear(client, source)
+            if (!syncToMesh || latest?.canSyncDismissal == false) return null
             return DismissEvent(client, source, at)
         }
     }
@@ -239,7 +248,10 @@ internal class MirrorLifecycle(
         // Bridge-local captures are never sent through the relay store.
         if (previous?.postTime != null && previous.postTime > at) return false
         if (store?.recordDismissal(key.client, key.source, at) == false) return false
-        revisions[key] = Revision(previous?.postTime, maxOf(previous?.dismissedAt ?: Long.MIN_VALUE, at))
+        revisions[key] = Revision(
+            previous?.postTime, maxOf(previous?.dismissedAt ?: Long.MIN_VALUE, at),
+            canSyncDismissal = previous?.canSyncDismissal ?: true,
+        )
         return true
     }
 

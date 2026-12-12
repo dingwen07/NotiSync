@@ -46,7 +46,7 @@ class AmsMediaBridge(
     /** Later updates — quiet DATA_SYNC path ([MirrorEngine.sendNotificationViaDataSync]). */
     private val sendQuietToMesh: suspend (CapturedNotification) -> Int,
     /** Broadcast the card's dismissal when playback ends ([MirrorEngine.sourceRemoved]). */
-    private val dismissMesh: suspend (String) -> Unit,
+    private val dismissMesh: suspend (String, Long) -> Unit,
     private val quietHours: QuietHoursPolicy,
     private val now: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -162,7 +162,7 @@ class AmsMediaBridge(
             }
             val mapped = AmsNotificationMapper.map(clientId, snapshot, iphoneId(), iphoneName(), now())
             val notif = quietHours.atCapture(mapped)
-            lastEmitAt = now()
+            lastEmitAt = notif.postTime
             val first = !shown
             shown = true
             lastPostedKey = notif.sourceKey
@@ -190,7 +190,8 @@ class AmsMediaBridge(
         val key = lastPostedKey ?: return
         lastPostedKey = null
         clearLocal(clientId, key)
-        if (wasMirrored) scope.launch { runCatching { dismissMesh(key) } }
+        val postTime = lastEmitAt
+        if (wasMirrored) scope.launch { runCatching { dismissMesh(key, postTime) } }
     }
 
     private companion object {

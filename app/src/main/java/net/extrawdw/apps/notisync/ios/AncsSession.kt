@@ -1,6 +1,5 @@
 package net.extrawdw.apps.notisync.ios
 
-import net.extrawdw.notisync.protocol.CallType
 import net.extrawdw.notisync.protocol.CapturedNotification
 import java.util.concurrent.ConcurrentHashMap
 
@@ -8,7 +7,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Only publication and removal are serialized. Neither GATT nor network I/O holds the publication lock.
  */
 internal class AncsSession {
-    class Active(val key: String, val postTime: Long, val liveCall: Boolean)
+    class Active(val key: String, val postTime: Long, val canSyncDismissal: Boolean)
 
     private val pending = ConcurrentHashMap<Int, Event>()
     private val active = ConcurrentHashMap<Int, Active>()
@@ -33,8 +32,7 @@ internal class AncsSession {
                 val ordered = if (prior != null && capture.postTime <= prior) {
                     capture.copy(postTime = prior + 1)
                 } else capture
-                val live = ordered.callType == CallType.INCOMING || ordered.callType == CallType.ONGOING
-                active[uid] = Active(ordered.sourceKey, ordered.postTime, live)
+                active[uid] = Active(ordered.sourceKey, ordered.postTime, ordered.canSyncDismissal)
                 display(ordered)
                 ordered
             }

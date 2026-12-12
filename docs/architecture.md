@@ -28,6 +28,26 @@ An Android Bluetooth bridge can also capture iPhone notifications via ANCS and f
 this flow. The iOS app itself is a notification receiver. Desktop feature clients communicate
 with `notisyncd` through a local API, and the daemon handles encrypted peer messaging.
 
+### Notification delivery and dismissal
+
+For an ordinary quiet notification to iOS, send a `NOTIFICATION` with `NORMAL` urgency and
+`quietDelivery = true`. These settings control different stages of delivery.
+
+- The broker uses **urgency** to select the APNs push type. `HIGH` requests an alert and can play
+  the fallback sound if the extension cannot process it. `NORMAL` uses a background push, which
+  iOS may delay. The desktop generic sender defaults notifications to `HIGH`.
+- The encrypted **`quietDelivery`** flag requests quiet presentation after decryption. Android
+  can show the notification silently or hide it. iOS keeps it in the Inbox. A background push
+  alone still allows the receiving app to present a local alert.
+- **`silentUpdate`** requests an in-place refresh. It neither sets urgency nor activates quiet hours.
+  A prompt update can use `HIGH` on Android while its quiet iOS copy uses `NORMAL`.
+
+A local dismissal may sync when the source is clearable and the notification is outside a live
+call. Both clients derive this from the capture. Either the visible row or the latest accepted
+state can veto sync. Android falls back to the visible row if its in-memory state is gone.
+Updating the text under the same source key keeps the swipe eligible.
+When the source itself disappears, its removal still clears the corresponding mirrors.
+
 ## Repository map
 
 The root [Gradle settings](../settings.gradle.kts) define the JVM/Android modules. The native iOS

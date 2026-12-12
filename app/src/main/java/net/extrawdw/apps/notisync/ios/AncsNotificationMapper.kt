@@ -89,7 +89,7 @@ object AncsNotificationMapper {
             // A ringing call is INCOMING (rings); an answered/active call is ONGOING (doesn't ring, shows Hang up);
             // a missed call / voicemail carries NO callType and mirrors as an ordinary notification that never rings.
             // (The receiver's non-CallStyle "any call-category post rings" fallback is Android-only — see
-            // RemoteNotificationPoster.isRingingCall — since an ANCS capture is never a foreground service.)
+            // CapturedNotification.isRingingCall — since an ANCS capture is never a foreground service.)
             callType = callType,
             // Always HIGH: iOS shows notifications as banners, so the mirrored channel must stay banner-capable.
             // The per-notification iOS "silent" flag is deliberately ignored here — it flips at runtime (e.g. iOS

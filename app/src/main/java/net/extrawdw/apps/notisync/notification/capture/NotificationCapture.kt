@@ -574,11 +574,11 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             ongoingPending.remove(sbn.key)
             ongoingFlushJobs.remove(sbn.key)?.cancel()
             lastMediaSignature.remove(sbn.key)
-            updatePostTimes.remove(sbn.key)
+            val lastPostTime = updatePostTimes.remove(sbn.key) ?: sbn.postTime
             // Guard only the send, not the debounce delay above (which must stay cancellable so a
             // cancel+repost aborts cleanly): a re-attestation in cooldown throws, and this bare launch
             // would otherwise surface it as an uncaught exception that crashes the scope.
-            runCatching { eng.sourceRemoved(sbn.key) }
+            runCatching { eng.sourceRemoved(sbn.key, maxOf(sbn.postTime, lastPostTime)) }
         }
         pendingDismissals.put(sbn.key, job)?.cancel()
     }

@@ -63,7 +63,8 @@ import net.extrawdw.apps.notisync.ui.icons.material.outlined.close as CloseIcon
 import net.extrawdw.notisync.protocol.ProtocolCodec
 import java.time.DayOfWeek
 import java.time.format.TextStyle
-import java.util.Calendar
+import java.util.Date
+import java.util.TimeZone
 
 private val QuietHoursWindowsSaver = Saver<List<QuietHoursWindow>, String>(
     save = { ProtocolCodec.encodeToJson(it) },
@@ -412,11 +413,8 @@ private fun formatQuietHoursRange(context: Context, window: QuietHoursWindow): S
 
 private fun formatQuietHoursTime(context: Context, minute: Int): String {
     if (minute == 1440 && DateFormat.is24HourFormat(context)) return "24:00"
-    val time = Calendar.getInstance().apply {
-        set(Calendar.HOUR_OF_DAY, minute / 60 % 24)
-        set(Calendar.MINUTE, minute % 60)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }
-    return DateFormat.getTimeFormat(context).format(time.time)
+    // A saved wall time has no date. Formatting in UTC avoids normalizing 02:30 into 03:30
+    // on a spring-forward day while retaining Android's locale and 12/24-hour preference.
+    val format = DateFormat.getTimeFormat(context).apply { timeZone = TimeZone.getTimeZone("UTC") }
+    return format.format(Date(minute * 60_000L))
 }
