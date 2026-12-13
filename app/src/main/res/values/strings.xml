@@ -118,6 +118,8 @@
     <string name="ssh_key_provider_export_available">Available</string>
     <string name="ssh_key_provider_export_copy_protection">Protected by Android Keystore · %1$s</string>
     <string name="ssh_key_provider_storage_android_keystore" translatable="false">Android Keystore</string>
+    <string name="ssh_key_provider_hybrid_short">Hybrid</string>
+    <string name="ssh_key_provider_generated_hybrid">ML-DSA-44 + Ed25519 requires compatible SSH software such as OpenSSH 10.6. Android Keystore protects the private key at rest. Signing runs in app memory and requires approval every time. No export copy is kept.</string>
     <string name="ssh_key_provider_storage_android_keystore_wrapped">Software Wrapped</string>
     <string name="ssh_key_provider_storage_credential_manager_webauthn">Credential Manager · WebAuthn</string>
     <string name="ssh_key_provider_webauthn_action">Passkey</string>

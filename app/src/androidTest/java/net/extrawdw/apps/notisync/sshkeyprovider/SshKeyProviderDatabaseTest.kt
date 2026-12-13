@@ -13,7 +13,20 @@ import net.extrawdw.apps.notisync.data.storage.operational.OperationalDatabaseFa
 import net.extrawdw.apps.notisync.testsupport.RoomStorageTestContext
 import net.extrawdw.apps.notisync.testsupport.initializeOperationalTestDatabase
 import net.extrawdw.notisync.protocol.ClientId
+import net.extrawdw.notisync.protocol.DesktopProcessContext
+import net.extrawdw.notisync.protocol.DesktopProcessContextSource
 import net.extrawdw.notisync.protocol.SshApprovalPolicy
+import net.extrawdw.notisync.protocol.SshConnectionDirection
+import net.extrawdw.notisync.protocol.SshDestinationContext
+import net.extrawdw.notisync.protocol.SshDestinationProvenance
+import net.extrawdw.notisync.protocol.SshKeyAlgorithm
+import net.extrawdw.notisync.protocol.SshOperationalKeyProvider
+import net.extrawdw.notisync.protocol.SshRememberDisposition
+import net.extrawdw.notisync.protocol.SshSignRequest
+import net.extrawdw.notisync.protocol.SshSignResultKind
+import net.extrawdw.notisync.protocol.SshSignatureAlgorithm
+import net.extrawdw.notisync.ssh.core.SshSignatureMethod
+import net.extrawdw.notisync.ssh.core.SshSignatureVerifier
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -48,6 +61,77 @@ class SshKeyProviderDatabaseTest {
         store = null
         OperationalDatabaseFactory.close(context)
         context.deleteDatabase(DATABASE_NAME)
+    }
+
+    @Test
+    fun hybridKeyRequiresApprovalAfterReopenAndNeverCreatesAnExportCopy() {
+        val provider = ClientId("b".repeat(52))
+        val algorithm = SshKeyAlgorithm.SSH_MLDSA44_ED25519
+        val now = System.currentTimeMillis()
+        val initial = SshKeyProviderStore(context).also { store = it }
+        assertThrows(IllegalArgumentException::class.java) {
+            initial.generateKey(algorithm, "Hybrid", now, allowExport = true)
+        }
+        val generated = try {
+            initial.generateKey(algorithm, "Hybrid", now) as SshKeyStorageResult.Stored
+        } catch (failure: SshOperationalCandidateException) {
+            // A software-only Keystore must leave the inventory empty, without downgrading the key.
+            if (!failure.isHardwareBackedSshKeystoreUnavailable()) throw failure
+            assertTrue(initial.snapshot(provider, null, now).allKeys.isEmpty())
+            return
+        }
+        val key = generated.descriptor
+        initial.close()
+        val reopened = SshKeyProviderStore(context).also { store = it }
+        try {
+            val snapshot = reopened.snapshot(provider, null, now)
+            assertTrue(snapshot.keys.isEmpty())
+            val restored = snapshot.hybridKeys.single()
+            assertEquals(key.providerKeyId, restored.providerKeyId)
+            assertEquals(SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED, restored.operationalKey.provider)
+            assertNull(restored.exportCopy)
+            assertEquals(SshApprovalPolicy.ALWAYS_ASK, restored.approvalPolicy)
+            assertThrows(IllegalArgumentException::class.java) {
+                reopened.updateKeyMetadata(key.providerKeyId, "Hybrid", SshApprovalPolicy.ALLOW_REMEMBER)
+            }
+            val request = SshSignRequest(
+                requestId = "1".repeat(32),
+                requesterClientId = ClientId("a".repeat(52)),
+                requestedAt = now,
+                expiresAt = now + 30_000,
+                publicKeyBlob = key.publicKeyBlob,
+                data = "disposable request".encodeToByteArray(),
+                flags = 0,
+                requestedSignatureAlgorithm = SshSignatureAlgorithm.SSH_MLDSA44_ED25519,
+                eligibleProviderClientIds = listOf(provider),
+                authorizationGeneration = "2".repeat(32),
+                authorizationEpoch = 1,
+                processContext = DesktopProcessContext(DesktopProcessContextSource.UNAVAILABLE),
+                destinationContext = SshDestinationContext(SshDestinationProvenance.UNKNOWN, SshConnectionDirection.UNKNOWN),
+                connectionId = "3".repeat(32),
+                confirmationRequired = true,
+            )
+            assertEquals(SshProviderAcceptResult.STORED, reopened.acceptSign(request, now))
+            assertNull(reopened.autoApproveRemembered(request.requestId, provider, now))
+            assertTrue(reopened.reject(request.requestId, provider, now))
+            assertNull(reopened.approve(request.requestId, provider, now))
+
+            val next = request.copy(requestId = "4".repeat(32))
+            assertEquals(SshProviderAcceptResult.STORED, reopened.acceptSign(next, now))
+            assertNull(reopened.autoApproveRemembered(next.requestId, provider, now))
+            val result = requireNotNull(reopened.approve(next.requestId, provider, now))
+            assertEquals(SshSignResultKind.SIGNED, result.kind)
+            val signature = requireNotNull(result.signature)
+            assertEquals(SshRememberDisposition.NONE, signature.rememberDisposition)
+            assertTrue(
+                SshSignatureVerifier.verify(
+                    key.publicKeyBlob, next.data, signature.signatureBlob, SshSignatureMethod.MLDSA44_ED25519,
+                ),
+            )
+        } finally {
+            reopened.deleteKey(key.providerKeyId)
+        }
+        assertTrue(reopened.snapshot(provider, null, now).allKeys.isEmpty())
     }
 
     @Test

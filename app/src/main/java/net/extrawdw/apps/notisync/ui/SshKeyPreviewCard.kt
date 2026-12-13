@@ -119,6 +119,7 @@ private fun PreviewValue(
 
 private fun SshKeyAlgorithm.displayName(preview: SshKeyPreview): String = when (this) {
     SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
+    SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> "ML-DSA-44 + Ed25519"
     SshKeyAlgorithm.SSH_RSA -> runCatching {
         (SshPublicKeyCodec.decode(preview.publicKeyBlob).publicKey as RSAPublicKey).modulus.bitLength()
     }.getOrNull()?.let { "RSA $it" } ?: "RSA"

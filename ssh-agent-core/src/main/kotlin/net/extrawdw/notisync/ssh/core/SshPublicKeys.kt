@@ -15,12 +15,17 @@ import java.security.spec.ECPublicKeySpec
 import java.security.spec.RSAPublicKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
+import org.bouncycastle.asn1.iana.IANAObjectIdentifiers
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.math.ec.rfc8032.Ed25519
 
 internal val SSH_BOUNCY_CASTLE_PROVIDER by lazy(LazyThreadSafetyMode.PUBLICATION) { BouncyCastleProvider() }
 
 enum class SshKeyType(val wireName: String) {
     ED25519("ssh-ed25519"),
+    MLDSA44_ED25519("ssh-mldsa44-ed25519"),
     RSA("ssh-rsa"),
     ECDSA_NISTP256("ecdsa-sha2-nistp256"),
     WEBAUTHN_SK_ECDSA_NISTP256("sk-ecdsa-sha2-nistp256@openssh.com"),
@@ -37,6 +42,9 @@ data class DecodedSshPublicKey(
 
 object SshPublicKeyCodec {
     const val MAXIMUM_PUBLIC_KEY_BLOB_SIZE = 16 * 1024
+    // draft-ietf-sshm-composite-sigs §4.1. One string, ML-DSA-44 followed by Ed25519.
+    private const val HYBRID_PUBLIC_KEY_SIZE = 1312 + 32
+    private val hybridAlgorithm = AlgorithmIdentifier(IANAObjectIdentifiers.id_MLDSA44_Ed25519_SHA512)
     private const val MINIMUM_RSA_BITS = 2048
     private const val MAXIMUM_RSA_BITS = 16_384
 
@@ -48,6 +56,13 @@ object SshPublicKeyCodec {
         val algorithm = reader.readUtf8(128)
         val decoded = when (algorithm) {
             SshKeyType.ED25519.wireName -> decodeEd25519(reader).let { Triple(it.first, it.second, null) }
+            SshKeyType.MLDSA44_ED25519.wireName -> {
+                val raw = reader.readString(HYBRID_PUBLIC_KEY_SIZE)
+                validateHybridPublicKey(raw)
+                val spki = SubjectPublicKeyInfo(hybridAlgorithm, raw)
+                val key = generateSoftwarePublicKey(SshSignatureMethod.MLDSA44_ED25519.jcaName, X509EncodedKeySpec(spki.encoded))
+                Triple(SshKeyType.MLDSA44_ED25519, key, null)
+            }
             SshKeyType.RSA.wireName -> decodeRsa(reader).let { Triple(it.first, it.second, null) }
             SshKeyType.ECDSA_NISTP256.wireName -> decodeEcdsaP256(reader).let { Triple(it.first, it.second, null) }
             SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256.wireName -> decodeWebAuthnEcdsaP256(reader)
@@ -58,6 +73,7 @@ object SshPublicKeyCodec {
     }
 
     fun encode(publicKey: PublicKey): ByteArray = when {
+        publicKey.algorithm == SshSignatureMethod.MLDSA44_ED25519.jcaName -> encodeHybrid(publicKey)
         publicKey is EdECPublicKey -> encodeEd25519(publicKey)
         isEd25519SubjectPublicKeyInfo(publicKey.encoded) -> encodeEd25519(publicKey.encoded)
         publicKey.algorithm.equals("Ed25519", ignoreCase = true) ||
@@ -78,6 +94,7 @@ object SshPublicKeyCodec {
             isEd25519SubjectPublicKeyInfo(publicKey.encoded) -> encodeEd25519(publicKey.encoded)
             else -> throw SshWireException("provider did not return an Ed25519 public key")
         }
+        SshKeyType.MLDSA44_ED25519 -> encodeHybrid(publicKey)
         SshKeyType.RSA -> encodeRsa(
             publicKey as? RSAPublicKey
                 ?: throw SshWireException("provider did not return an RSA public key"),
@@ -105,6 +122,22 @@ object SshPublicKeyCodec {
         if (encoded.size != 32) throw SshWireException("Ed25519 public key must be 32 bytes")
         val key = generateSoftwarePublicKey("Ed25519", X509EncodedKeySpec(ED25519_SPKI_PREFIX + encoded))
         return SshKeyType.ED25519 to key
+    }
+
+    private fun validateHybridPublicKey(raw: ByteArray) {
+        if (raw.size != HYBRID_PUBLIC_KEY_SIZE || !Ed25519.validatePublicKeyFull(raw, raw.size - 32)) {
+            throw SshWireException("invalid ML-DSA-44 + Ed25519 public key")
+        }
+    }
+
+    private fun encodeHybrid(publicKey: PublicKey): ByteArray {
+        val spki = SubjectPublicKeyInfo.getInstance(publicKey.encoded)
+        if (spki == null || spki.algorithm != hybridAlgorithm || spki.publicKeyData.padBits != 0) {
+            throw SshWireException("provider did not return an ML-DSA-44 + Ed25519 public key")
+        }
+        val raw = spki.publicKeyData.octets
+        validateHybridPublicKey(raw)
+        return SshWireWriter().writeUtf8(SshKeyType.MLDSA44_ED25519.wireName).writeString(raw).toByteArray()
     }
 
     private fun decodeRsa(reader: SshWireReader): Pair<SshKeyType, PublicKey> {

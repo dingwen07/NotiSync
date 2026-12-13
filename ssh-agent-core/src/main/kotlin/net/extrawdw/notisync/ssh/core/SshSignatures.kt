@@ -8,6 +8,7 @@ import java.util.Base64
 
 enum class SshSignatureMethod(val wireName: String, val jcaName: String) {
     ED25519("ssh-ed25519", "Ed25519"),
+    MLDSA44_ED25519("ssh-mldsa44-ed25519", "MLDSA44-Ed25519-SHA512"),
     RSA_SHA2_256("rsa-sha2-256", "SHA256withRSA"),
     RSA_SHA2_512("rsa-sha2-512", "SHA512withRSA"),
     ECDSA_NISTP256("ecdsa-sha2-nistp256", "SHA256withECDSA"),
@@ -24,6 +25,13 @@ data class DecodedSshSignature(
 )
 
 object SshSignatureCodec {
+    // draft-ietf-sshm-composite-sigs §4.2. Require the complete composite in both directions.
+    private fun checkHybridSize(method: SshSignatureMethod, signature: ByteArray) {
+        if (method == SshSignatureMethod.MLDSA44_ED25519 && signature.size != 2420 + 64) {
+            throw SshWireException("invalid ML-DSA-44 + Ed25519 signature length")
+        }
+    }
+
     fun decode(signatureBlob: ByteArray): DecodedSshSignature {
         val reader = SshWireReader(signatureBlob, SshPublicKeyCodec.MAXIMUM_PUBLIC_KEY_BLOB_SIZE)
         val name = reader.readUtf8(128)
@@ -36,6 +44,7 @@ object SshSignatureCodec {
         } else {
             reader.readString(16 * 1024).also { reader.requireEnd() }
         }
+        checkHybridSize(method, signature)
         return DecodedSshSignature(method, signature)
     }
 
@@ -46,6 +55,7 @@ object SshSignatureCodec {
         if (signature.isEmpty() || signature.size > 16 * 1024) {
             throw SshWireException("signature is outside the allowed bounds")
         }
+        checkHybridSize(method, signature)
         return SshWireWriter().writeUtf8(method.wireName).writeString(signature).toByteArray()
     }
 }
@@ -227,6 +237,10 @@ object SshSignatureVerifier {
                 if (flags != 0L) throw SshWireException("Ed25519 does not accept SSH agent flags")
                 SshSignatureMethod.ED25519
             }
+            SshKeyType.MLDSA44_ED25519 -> {
+                if (flags != 0L) throw SshWireException("ML-DSA-44 + Ed25519 does not accept SSH agent flags")
+                SshSignatureMethod.MLDSA44_ED25519
+            }
             SshKeyType.ECDSA_NISTP256 -> {
                 if (flags != 0L) throw SshWireException("ECDSA does not accept SSH agent flags")
                 SshSignatureMethod.ECDSA_NISTP256
@@ -270,6 +284,12 @@ object SshSignatureVerifier {
             initVerify(key.publicKey)
             update(data)
             verify(jcaSignature)
+        }
+        if (expectedMethod == SshSignatureMethod.MLDSA44_ED25519) {
+            // Use BC's composite verifier, including its domain separation and both component checks.
+            return runCatching {
+                verifyWith(Signature.getInstance(expectedMethod.jcaName, SSH_BOUNCY_CASTLE_PROVIDER))
+            }.getOrDefault(false)
         }
         val platform = runCatching {
             verifyWith(Signature.getInstance(expectedMethod.jcaName))
@@ -321,6 +341,7 @@ object SshSignatureVerifier {
 
     internal fun methodMatchesKey(method: SshSignatureMethod, keyType: SshKeyType): Boolean = when (keyType) {
         SshKeyType.ED25519 -> method == SshSignatureMethod.ED25519
+        SshKeyType.MLDSA44_ED25519 -> method == SshSignatureMethod.MLDSA44_ED25519
         SshKeyType.ECDSA_NISTP256 -> method == SshSignatureMethod.ECDSA_NISTP256
         SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256 ->
             method == SshSignatureMethod.WEBAUTHN_SK_ECDSA_NISTP256

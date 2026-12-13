@@ -49,6 +49,40 @@ private key. Restoring the record still requires access to the same credential o
 credential-provider-backed copy. Passkey compatibility depends on the provider and SSH client;
 a credential that works for a website is not automatically compatible with SSH.
 
+### Hybrid user authentication with ML-DSA-44 + Ed25519
+
+Choose **Hybrid** on Android or **ML-DSA-44 + Ed25519** on iOS when generating a new key.
+This is opt-in. The phone generates two fresh components for one identity, and every signature
+requires manual approval and verification of both components. Existing keys and the generation
+default are unchanged. The SSH client and server negotiate transport key exchange separately.
+
+- Update the desktop agent and phone provider **before** generating the key. Older NotiSync
+  agents skip the hybrid inventory field and still read the other identities. If an old agent
+  cached that inventory revision, the new key may only appear after the next change to the
+  phone's key inventory.
+- Use a client and server that support the exact `ssh-mldsa44-ed25519` algorithm, such as
+  [OpenSSH 10.6](https://www.openssh.org/txt/release-10.6). Check the client with
+  `ssh -Q key-plain` and confirm that the destination allows the algorithm for user authentication.
+  The earlier experimental name ending in `@openssh.com` is incompatible.
+- The phone signs in software. Android protects the stored key with a hardware-backed Android
+  Keystore AES key and refuses creation if that protection is unavailable. iOS uses Keychain.
+  Neither device offers a private-key export, file import or desktop `ssh-add` import for this
+  type. Keep another way to access the account in case you lose or replace the phone.
+
+[Register the public key](#register-the-public-key) and select the NotiSync agent as described below.
+Save only the chosen public line in a separate `.pub` file. On a POSIX shell with the agent selected,
+test signing first, then explicitly require the hybrid method for a login to your own test account.
+
+```bash
+ssh-add -T ./hybrid.pub
+ssh -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+    -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519 -i ./hybrid.pub user@host
+```
+
+Verify the host key and review each prompt. The agent cannot sign with just one half of this key.
+An unrestricted SSH client may try other identities or authentication methods independently.
+Keep your existing access until a second session succeeds with the hybrid method required.
+
 ### Register the public key
 
 Copy the intended public key from the phone or select its complete line from `ssh-add -L`.
@@ -219,7 +253,8 @@ timeout is 120 seconds.
   but are ignored while this policy is active.
 - **Allow remembering:** eligible requests can use remembered authorization. On Android, long-press
   **Approve** during review to choose the available application, host, and duration scope.
-- **Passkeys:** provider interaction is required for every signature; approvals cannot be remembered.
+- **Passkeys** require interaction with the credential provider for every signature.
+- **Hybrid keys** always require manual approval. You cannot save an approval for a later request.
 
 Per-use biometric requirements still apply independently of remembered approval. To remove a saved
 grant, use **Forget authorization** in the key's remembered-authorizations list. Switching to

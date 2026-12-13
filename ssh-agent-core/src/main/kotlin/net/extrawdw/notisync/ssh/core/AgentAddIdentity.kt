@@ -156,6 +156,8 @@ object AgentAddIdentityParser {
     private fun validatePair(type: SshKeyType, publicKey: PublicKey, privateKey: PrivateKey) {
         val algorithm = when (type) {
             SshKeyType.ED25519 -> "Ed25519"
+            SshKeyType.MLDSA44_ED25519 ->
+                throw SshWireException("hybrid SSH keys must be generated on the signing device")
             SshKeyType.RSA -> "SHA256withRSA"
             SshKeyType.ECDSA_NISTP256 -> "SHA256withECDSA"
             SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256 ->

@@ -6,6 +6,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
@@ -59,6 +60,7 @@ import net.extrawdw.notisync.ssh.core.AgentNumbers
 import net.extrawdw.notisync.ssh.core.EcdsaSignatureTranscoder
 import net.extrawdw.notisync.ssh.core.SshAgentFrameCodec
 import net.extrawdw.notisync.ssh.core.SshPublicKeyCodec
+import net.extrawdw.notisync.ssh.core.SshSignatureCodec
 import net.extrawdw.notisync.ssh.core.SshSignatureMethod
 import net.extrawdw.notisync.ssh.core.SshSignatureVerifier
 import net.extrawdw.notisync.ssh.core.SshUserAuthParser
@@ -79,15 +81,88 @@ import net.extrawdw.notisync.sshagent.endpoint.AgentLockState
 import net.extrawdw.notisync.sshagent.endpoint.AuthorizationLockCoordinator
 import net.extrawdw.notisync.sshagent.endpoint.LocalCallerSnapshot
 import net.extrawdw.notisync.sshagent.signing.SignCoordinator
+import org.bouncycastle.asn1.iana.IANAObjectIdentifiers
+import org.bouncycastle.jcajce.CompositePrivateKey
+import org.bouncycastle.jcajce.CompositePublicKey
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class WebAuthnSshAgentEndToEndTest {
+class SshAgentEndToEndTest {
     @Test
     fun `desktop lists a WebAuthn key and returns a verified OpenSSH signature`() {
+        val keyPair = KeyPairGenerator.getInstance("EC").run {
+            initialize(ECGenParameterSpec("secp256r1"))
+            generateKeyPair()
+        }
+        val publicKeyBlob = SshPublicKeyCodec.encodeWebAuthnEcdsaP256(keyPair.public, RP_ID)
+        verifyRoundTrip(
+            webAuthnDescriptor(publicKeyBlob),
+            SshSignatureAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256,
+            SshSignatureMethod.WEBAUTHN_SK_ECDSA_NISTP256,
+        ) { data -> webAuthnSignature(keyPair.private, data) }
+    }
+
+    @Test
+    fun `desktop requests confirmation for a hybrid key and checks both components`() {
+        val bc = BouncyCastleProvider()
+        val ml = KeyPairGenerator.getInstance("ML-DSA-44", bc).generateKeyPair()
+        val ed = KeyPairGenerator.getInstance("Ed25519", bc).generateKeyPair()
+        val oid = IANAObjectIdentifiers.id_MLDSA44_Ed25519_SHA512
+        val publicKeyBlob = SshPublicKeyCodec.encode(CompositePublicKey(oid, ml.public, ed.public))
+        val privateKey = CompositePrivateKey(oid, ml.private, ed.private)
+        val method = SshSignatureMethod.MLDSA44_ED25519
+        val descriptor = SshKeyDescriptor(
+            providerKeyId = "2".repeat(32),
+            publicKeyBlob = publicKeyBlob,
+            publicKeyBlobSha256 = sha256(publicKeyBlob),
+            algorithm = SshKeyAlgorithm.SSH_MLDSA44_ED25519,
+            displayName = "Hybrid SSH",
+            origin = SshKeyOrigin.GENERATED,
+            operationalKey = SshOperationalKeyProtection(
+                SshOperationalKeyProvider.APPLE_KEYCHAIN, SshStorageSecurityLevel.KEYCHAIN,
+                SshUserVerificationPolicy.NONE, strongBoxAttempted = false, strongBoxFallback = false,
+            ),
+            exportCopy = null,
+            approvalPolicy = SshApprovalPolicy.ALWAYS_ASK,
+            createdAt = NOW,
+        )
+        fun checkResult(damagedOffset: Int? = null, disposition: SshRememberDisposition = SshRememberDisposition.NONE) {
+            verifyRoundTrip(
+                descriptor, SshSignatureAlgorithm.SSH_MLDSA44_ED25519, method,
+                expectSuccess = damagedOffset == null && disposition == SshRememberDisposition.NONE,
+                disposition = disposition,
+            ) { data ->
+                val raw = Signature.getInstance(method.jcaName, bc).run {
+                    initSign(privateKey, SecureRandom())
+                    update(data)
+                    sign()
+                }
+                if (damagedOffset != null) raw[damagedOffset] = (raw[damagedOffset].toInt() xor 1).toByte()
+                SshSignatureCodec.encode(method, raw)
+            }
+        }
+        checkResult()
+        checkResult(damagedOffset = 0)
+        checkResult(damagedOffset = 2420)
+        checkResult(disposition = SshRememberDisposition.MATCHED_PEER)
+        checkResult(disposition = SshRememberDisposition.CREATED_PEER)
+    }
+
+    private fun verifyRoundTrip(
+        descriptor: SshKeyDescriptor,
+        expectedAlgorithm: SshSignatureAlgorithm,
+        method: SshSignatureMethod,
+        expectSuccess: Boolean = true,
+        disposition: SshRememberDisposition = SshRememberDisposition.NONE,
+        sign: (ByteArray) -> ByteArray,
+    ) {
+        val publicKeyBlob = descriptor.publicKeyBlob
+        val hybrid = descriptor.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519
         withTemporaryDatabase { database ->
             val requester = ClientId("a".repeat(52))
             val provider = ClientId("b".repeat(52))
@@ -116,12 +191,6 @@ class WebAuthnSshAgentEndToEndTest {
                 forgetOutbox = AuthorizationForgetOutbox(database),
                 now = { NOW },
             )
-            val keyPair = KeyPairGenerator.getInstance("EC").run {
-                initialize(ECGenParameterSpec("secp256r1"))
-                generateKeyPair()
-            }
-            val publicKeyBlob = SshPublicKeyCodec.encodeWebAuthnEcdsaP256(keyPair.public, RP_ID)
-            val descriptor = webAuthnDescriptor(publicKeyBlob)
             assertEquals(
                 SnapshotApplyResult.APPLIED,
                 snapshots.apply(
@@ -131,8 +200,9 @@ class WebAuthnSshAgentEndToEndTest {
                         inventoryGeneration = "1".repeat(32),
                         revision = 1,
                         generatedAt = NOW,
-                        keys = listOf(descriptor),
+                        keys = if (hybrid) emptyList() else listOf(descriptor),
                         providerHealth = SshProviderHealth.HEALTHY,
+                        hybridKeys = if (hybrid) listOf(descriptor) else emptyList(),
                     ),
                     NOW,
                 ),
@@ -169,13 +239,20 @@ class WebAuthnSshAgentEndToEndTest {
                     )
                 }
                 val outbound = api.outbound.poll(5, TimeUnit.SECONDS)
-                    ?: error("desktop did not send the WebAuthn signing request")
+                    ?: error("desktop did not send the signing request")
                 val signRequest = requireNotNull(decode(outbound).sshAgent?.signRequest)
-                assertEquals(SshSignatureAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256, signRequest.requestedSignatureAlgorithm)
+                assertEquals(expectedAlgorithm, signRequest.requestedSignatureAlgorithm)
+                assertNull(signRequest.validationError(::sha256))
+                if (hybrid) {
+                    assertTrue(signRequest.confirmationRequired)
+                    assertNotNull(signRequest.copy(confirmationRequired = false).validationError())
+                    assertNotNull(signRequest.copy(flags = 2).validationError())
+                    assertEquals(method.wireName, SshUserAuthParser.parse(signRequest.data)?.publicKeyAlgorithm)
+                }
                 assertArrayEquals(publicKeyBlob, signRequest.publicKeyBlob)
                 assertArrayEquals(signData, signRequest.data)
 
-                val signatureBlob = webAuthnSignature(keyPair.private, signData)
+                val signatureBlob = sign(signData)
                 InboundSshSyncLoop(api, snapshots, signing, now = { NOW }).process(
                     resultRecord(
                         provider,
@@ -188,7 +265,7 @@ class WebAuthnSshAgentEndToEndTest {
                             providerClientId = provider,
                             signature = SshSignatureResult(
                                 signatureBlob = signatureBlob,
-                                rememberDisposition = SshRememberDisposition.NONE,
+                                rememberDisposition = disposition,
                                 authorizationGeneration = signRequest.authorizationGeneration,
                                 authorizationEpoch = signRequest.authorizationEpoch,
                             ),
@@ -202,22 +279,19 @@ class WebAuthnSshAgentEndToEndTest {
                 assertEquals(AgentNumbers.SSH_AGENT_IDENTITIES_ANSWER, identities.readByte())
                 assertEquals(1L, identities.readUInt32())
                 assertArrayEquals(publicKeyBlob, identities.readString(16 * 1024))
-                assertEquals(DISPLAY_NAME, identities.readUtf8(1024))
+                assertEquals(descriptor.displayName, identities.readUtf8(1024))
                 identities.requireEnd()
 
                 val signed = SshWireReader(requireNotNull(SshAgentFrameCodec.read(output)))
-                assertEquals(AgentNumbers.SSH_AGENT_SIGN_RESPONSE, signed.readByte())
-                val returnedSignature = signed.readString(16 * 1024)
+                if (expectSuccess) {
+                    assertEquals(AgentNumbers.SSH_AGENT_SIGN_RESPONSE, signed.readByte())
+                    val returnedSignature = signed.readString(16 * 1024)
+                    assertArrayEquals(signatureBlob, returnedSignature)
+                    assertTrue(SshSignatureVerifier.verify(publicKeyBlob, signData, returnedSignature, method))
+                } else {
+                    assertEquals(AgentNumbers.SSH_AGENT_FAILURE, signed.readByte())
+                }
                 signed.requireEnd()
-                assertArrayEquals(signatureBlob, returnedSignature)
-                assertTrue(
-                    SshSignatureVerifier.verify(
-                        publicKeyBlob,
-                        signData,
-                        returnedSignature,
-                        SshSignatureMethod.WEBAUTHN_SK_ECDSA_NISTP256,
-                    ),
-                )
                 assertEquals(null, SshAgentFrameCodec.read(output))
                 assertEquals(listOf("result-envelope"), api.completed)
             } finally {
@@ -257,7 +331,7 @@ class WebAuthnSshAgentEndToEndTest {
         .writeUtf8("ssh-connection")
         .writeUtf8(SshUserAuthParser.PUBLIC_KEY_METHOD)
         .writeBoolean(true)
-        .writeUtf8("sk-ecdsa-sha2-nistp256@openssh.com")
+        .writeUtf8(SshPublicKeyCodec.decode(publicKeyBlob).wireName)
         .writeString(publicKeyBlob)
         .toByteArray()
 
@@ -314,7 +388,7 @@ class WebAuthnSshAgentEndToEndTest {
     )
 
     private fun withTemporaryDatabase(block: (AgentDatabase) -> Unit) {
-        val root = Path.of("build", "tmp", "webauthn-ssh-agent-end-to-end-test").toAbsolutePath()
+        val root = Path.of("build", "tmp", "ssh-agent-end-to-end-test").toAbsolutePath()
         Files.createDirectories(root)
         val directory = Files.createTempDirectory(root, "notisync-ssh-agent-test-")
         try {

@@ -5,6 +5,7 @@ import UIKit
 enum SshManagedGenerationAlgorithm: String, CaseIterable, Identifiable {
     case p256
     case ed25519
+    case mlDsa44Ed25519
     case rsa
 
     var id: String { rawValue }
@@ -12,6 +13,7 @@ enum SshManagedGenerationAlgorithm: String, CaseIterable, Identifiable {
         switch self {
         case .p256: "ECDSA P-256"
         case .ed25519: "Ed25519"
+        case .mlDsa44Ed25519: "ML-DSA-44 + Ed25519"
         case .rsa: "RSA"
         }
     }
@@ -567,6 +569,10 @@ private struct SshKeyDetailView: View {
                             Text("Passkey-backed keys always require credential-provider verification and cannot remember approvals.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
+                        } else if key.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519.rawValue {
+                            Text("Hybrid keys require approval for every signature.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         } else if rememberedAuthorizations.isEmpty {
                             Text("No remembered authorizations for this key.")
                                 .foregroundStyle(.secondary)
@@ -1119,6 +1125,11 @@ private struct SshGenerateKeyView: View {
                 Picker("Algorithm", selection: $algorithm) {
                     ForEach(SshManagedGenerationAlgorithm.allCases) { Text($0.title).tag($0) }
                 }
+                if algorithm == .mlDsa44Ed25519 {
+                    Text("Use a compatible client and server such as OpenSSH 10.6. Hybrid keys require approval for every signature.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 if algorithm == .rsa {
                     Picker("RSA Size", selection: $rsaBits) {
                         Text("2048 bits").tag(2048)
@@ -1470,6 +1481,7 @@ private enum SshUIError: LocalizedError {
 private func algorithmTitle(_ raw: String) -> String {
     switch raw {
     case "SSH_ED25519": "Ed25519"
+    case "SSH_MLDSA44_ED25519": "ML-DSA-44 + Ed25519"
     case "SSH_RSA": "RSA"
     case "ECDSA_NISTP256": "ECDSA P-256"
     case "WEBAUTHN_SK_ECDSA_NISTP256": String(localized: "Passkey ECDSA-SK")
@@ -1480,6 +1492,7 @@ private func algorithmTitle(_ raw: String) -> String {
 private func signatureAlgorithmTitle(_ raw: String) -> String {
     switch raw {
     case "SSH_ED25519": "Ed25519"
+    case "SSH_MLDSA44_ED25519": "ML-DSA-44 + Ed25519"
     case "RSA_SHA2_256": "RSA SHA-256"
     case "RSA_SHA2_512": "RSA SHA-512"
     case "ECDSA_NISTP256": "ECDSA P-256"
@@ -1520,6 +1533,7 @@ private func sshFingerprint(_ blob: Data) -> String {
 private func sshPublicKeyText(_ key: SshProviderKeyRecord) -> String {
     let wireName: String = switch key.algorithm {
     case "SSH_ED25519": "ssh-ed25519"
+    case "SSH_MLDSA44_ED25519": "ssh-mldsa44-ed25519"
     case "SSH_RSA": "ssh-rsa"
     case "ECDSA_NISTP256": "ecdsa-sha2-nistp256"
     case "WEBAUTHN_SK_ECDSA_NISTP256": "sk-ecdsa-sha2-nistp256@openssh.com"

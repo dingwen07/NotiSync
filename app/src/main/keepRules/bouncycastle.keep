@@ -12,3 +12,14 @@
 -keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.x509.** { *; }
 -keep,allowoptimization class org.bouncycastle.jcajce.provider.symmetric.AES** { *; }
 -keep,allowoptimization class org.bouncycastle.jcajce.provider.symmetric.PBEPBKDF2** { *; }
+
+# ssh-mldsa44-ed25519 signs with the composite service. Its component generators, factories
+# and signatures are looked up independently. Ed25519 is covered by the EdEC rules above.
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.MLDSA$Mappings { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.mldsa.MLDSAKeyPairGeneratorSpi$MLDSA44 { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.mldsa.MLDSAKeyFactorySpi$MLDSA44 { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.mldsa.SignatureSpi$MLDSA44 { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.COMPOSITE$Mappings { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.COMPOSITE$KeyFactory { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.CompositeSignatures$Mappings { *; }
+-keep,allowoptimization class org.bouncycastle.jcajce.provider.asymmetric.compositesignatures.SignatureSpi$MLDSA44_Ed25519_SHA512 { *; }

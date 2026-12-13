@@ -8,6 +8,7 @@
 #include <OpenSSL/evp.h>
 #include <OpenSSL/param_build.h>
 #include <OpenSSL/pem.h>
+#include <OpenSSL/rand.h>
 #include <OpenSSL/rsa.h>
 #include <OpenSSL/ssl.h>
 #include <OpenSSL/x509.h>
@@ -731,6 +732,7 @@ enum {
 
 struct NSSshManagedKey {
     EVP_PKEY *pkey;
+    EVP_PKEY *hybridEd25519; // Only set for a composite key. pkey is then the ML-DSA component.
     NSSshManagedKeyAlgorithm algorithm;
 };
 
@@ -767,6 +769,8 @@ static NSSshManagedSignatureAlgorithm NSSshDefaultSignatureAlgorithm(
     switch (algorithm) {
         case NSSshManagedKeyAlgorithmEd25519:
             return NSSshManagedSignatureAlgorithmEd25519;
+        case NSSshManagedKeyAlgorithmMLDSA44Ed25519:
+            return NSSshManagedSignatureAlgorithmMLDSA44Ed25519;
         case NSSshManagedKeyAlgorithmRSA:
             return NSSshManagedSignatureAlgorithmRSASHA256;
         case NSSshManagedKeyAlgorithmECDSANistP256:
@@ -893,6 +897,132 @@ static int NSSshBIOHasOnlyWhitespace(BIO *bio) {
     return count == 0;
 }
 
+// OpenSSH 10.6, draft-ietf-sshm-composite-sigs §4. Both components are generated
+// together and used exclusively for the composite algorithm. The Keychain record
+// holds standard Composite ML-DSA PKCS#8 (draft-ietf-lamps-pq-composite-sigs §4.2).
+#define NS_SSH_HYBRID_OID "1.3.6.1.5.5.7.6.39"
+#define NS_SSH_HYBRID_LABEL "COMPSIG-MLDSA44-Ed25519-SHA512"
+enum {
+    NSHybridSeedBytes = 32,
+    NSHybridPrivateBytes = 2 * NSHybridSeedBytes,
+    NSMLDSA44PublicBytes = 1312,
+    NSMLDSA44SignatureBytes = 2420,
+    NSHybridSignatureBytes = NSMLDSA44SignatureBytes + 64,
+};
+
+static NSSshManagedKey *NSSshHybridFromSeeds(
+    const uint8_t *seeds, char *errorBuffer, size_t errorBufferLength
+) {
+    NSSshManagedKey *key = calloc(1, sizeof(*key));
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL);
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED, (void *)seeds, NSHybridSeedBytes),
+        OSSL_PARAM_construct_end()
+    };
+    int ok = key != NULL && ctx != NULL && EVP_PKEY_fromdata_init(ctx) == 1 &&
+        EVP_PKEY_fromdata(ctx, &key->pkey, EVP_PKEY_KEYPAIR, params) == 1;
+    EVP_PKEY_CTX_free(ctx);
+    if (ok) {
+        key->algorithm = NSSshManagedKeyAlgorithmMLDSA44Ed25519;
+        key->hybridEd25519 = EVP_PKEY_new_raw_private_key_ex(
+            NULL, "ED25519", NULL, seeds + NSHybridSeedBytes, NSHybridSeedBytes);
+        if (key->hybridEd25519 != NULL && NSSshManagedKeySelfTest(key, errorBuffer, errorBufferLength)) {
+            return key;
+        }
+    }
+    NSSshManagedKeyDestroy(key);
+    NSSshSetError(errorBuffer, errorBufferLength, "could not initialize both hybrid SSH components");
+    return NULL;
+}
+
+// Only the managed Keychain loader calls this. File and agent imports remain separate.
+NSSshManagedKey *NSSshManagedKeyRestoreHybrid(
+    const uint8_t *encoded, size_t length, char *errorBuffer, size_t errorBufferLength
+) {
+    ERR_clear_error();
+    if (encoded == NULL || length == 0 || length > NSSshMaximumEncodedKeyBytes) return NULL;
+    const unsigned char *cursor = encoded, *seeds = NULL;
+    PKCS8_PRIV_KEY_INFO *info = d2i_PKCS8_PRIV_KEY_INFO(NULL, &cursor, (long)length);
+    ASN1_OBJECT *expected = OBJ_txt2obj(NS_SSH_HYBRID_OID, 1);
+    const ASN1_OBJECT *oid = NULL;
+    const X509_ALGOR *algorithm = NULL;
+    int seedLength = 0, parameterType = V_ASN1_UNDEF;
+    NSSshManagedKey *key = NULL;
+    if (info != NULL && expected != NULL && cursor == encoded + length &&
+        PKCS8_pkey_get0(&oid, &seeds, &seedLength, &algorithm, info) == 1 &&
+        OBJ_cmp(oid, expected) == 0 && seeds != NULL && seedLength == NSHybridPrivateBytes) {
+        X509_ALGOR_get0(NULL, &parameterType, NULL, algorithm);
+        if (parameterType == V_ASN1_UNDEF) key = NSSshHybridFromSeeds(seeds, errorBuffer, errorBufferLength);
+    }
+    ASN1_OBJECT_free(expected);
+    PKCS8_PRIV_KEY_INFO_free(info);
+    if (key == NULL) NSSshSetError(errorBuffer, errorBufferLength, "invalid stored hybrid SSH key");
+    return key;
+}
+
+static PKCS8_PRIV_KEY_INFO *NSSshHybridPKCS8(const NSSshManagedKey *key) {
+    PKCS8_PRIV_KEY_INFO *info = PKCS8_PRIV_KEY_INFO_new();
+    ASN1_OBJECT *oid = OBJ_txt2obj(NS_SSH_HYBRID_OID, 1);
+    uint8_t *seeds = OPENSSL_malloc(NSHybridPrivateBytes);
+    size_t mlLength = 0, edLength = NSHybridSeedBytes;
+    if (info != NULL && oid != NULL && seeds != NULL &&
+        EVP_PKEY_get_octet_string_param(key->pkey, OSSL_PKEY_PARAM_ML_DSA_SEED,
+            seeds, NSHybridSeedBytes, &mlLength) == 1 && mlLength == NSHybridSeedBytes &&
+        EVP_PKEY_get_raw_private_key(key->hybridEd25519, seeds + mlLength, &edLength) == 1 &&
+        edLength == NSHybridSeedBytes &&
+        PKCS8_pkey_set0(info, oid, 0, V_ASN1_UNDEF, NULL, seeds, NSHybridPrivateBytes) == 1) {
+        return info; // info now owns the OID and private bytes.
+    }
+    OPENSSL_clear_free(seeds, NSHybridPrivateBytes);
+    ASN1_OBJECT_free(oid);
+    PKCS8_PRIV_KEY_INFO_free(info);
+    return NULL;
+}
+
+// §4.2: pure ML-DSA with the label as its FIPS 204 context and ordinary Ed25519.
+// Both operate on the same message representative with an empty SSH context.
+static int NSSshHybridComponent(
+    EVP_PKEY *key, const OSSL_PARAM *params, const uint8_t *message, size_t length,
+    uint8_t *output, const uint8_t *signature, size_t componentLength
+) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (ctx == NULL) return 0;
+    int ok;
+    if (output != NULL) {
+        size_t written = componentLength;
+        ok = EVP_DigestSignInit_ex(ctx, NULL, NULL, NULL, NULL, key, params) == 1 &&
+            EVP_DigestSign(ctx, output, &written, message, length) == 1 && written == componentLength;
+    } else {
+        ok = EVP_DigestVerifyInit_ex(ctx, NULL, NULL, NULL, NULL, key, params) == 1 &&
+            EVP_DigestVerify(ctx, signature, componentLength, message, length) == 1;
+    }
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
+static int NSSshHybridSignature(
+    const NSSshManagedKey *key, const uint8_t *message, size_t length,
+    uint8_t *output, const uint8_t *signature
+) {
+    static const char prefix[] = "CompositeAlgorithmSignatures2025" NS_SSH_HYBRID_LABEL;
+    // Include the final zero byte (empty context length).
+    uint8_t representative[sizeof(prefix) + 64];
+    memcpy(representative, prefix, sizeof(prefix));
+    if (EVP_Digest(message, length, representative + sizeof(prefix), NULL, EVP_sha512(), NULL) != 1) return 0;
+    char label[] = NS_SSH_HYBRID_LABEL;
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, label, sizeof(label) - 1),
+        OSSL_PARAM_construct_end()
+    };
+    int ml = NSSshHybridComponent(key->pkey, params, representative, sizeof(representative),
+        output, signature, NSMLDSA44SignatureBytes);
+    int ed = NSSshHybridComponent(key->hybridEd25519, NULL, representative, sizeof(representative),
+        output ? output + NSMLDSA44SignatureBytes : NULL,
+        signature ? signature + NSMLDSA44SignatureBytes : NULL, 64);
+    OPENSSL_cleanse(representative, sizeof(representative));
+    return ml && ed;
+}
+
 NSSshManagedKey *NSSshManagedKeyGenerate(
     NSSshManagedKeyAlgorithm algorithm,
     int rsaBits,
@@ -902,6 +1032,17 @@ NSSshManagedKey *NSSshManagedKeyGenerate(
     ERR_clear_error();
     const char *name = NULL;
     switch (algorithm) {
+        case NSSshManagedKeyAlgorithmMLDSA44Ed25519: {
+            uint8_t seeds[NSHybridPrivateBytes];
+            NSSshManagedKey *key = NULL;
+            if (RAND_priv_bytes(seeds, sizeof(seeds)) == 1) {
+                key = NSSshHybridFromSeeds(seeds, errorBuffer, errorBufferLength);
+            } else {
+                NSSshSetError(errorBuffer, errorBufferLength, "could not generate hybrid SSH key");
+            }
+            OPENSSL_cleanse(seeds, sizeof(seeds));
+            return key;
+        }
         case NSSshManagedKeyAlgorithmEd25519:
             name = "ED25519";
             break;
@@ -1256,7 +1397,8 @@ int NSSshManagedKeyCopyPKCS8(
         NSSshSetError(errorBuffer, errorBufferLength, "missing SSH private key");
         return 0;
     }
-    PKCS8_PRIV_KEY_INFO *info = EVP_PKEY2PKCS8(key->pkey);
+    PKCS8_PRIV_KEY_INFO *info = key->algorithm == NSSshManagedKeyAlgorithmMLDSA44Ed25519
+        ? NSSshHybridPKCS8(key) : EVP_PKEY2PKCS8(key->pkey);
     int encodedLength = info == NULL ? 0 : i2d_PKCS8_PRIV_KEY_INFO(info, NULL);
     if (encodedLength <= 0 || encodedLength > NSSshMaximumEncodedKeyBytes) {
         PKCS8_PRIV_KEY_INFO_free(info);
@@ -1294,7 +1436,14 @@ int NSSshManagedKeyCopyPublicKeyBlob(
     }
     NSSshOutputBuffer encoded = {0};
     int success = 0;
-    if (key->algorithm == NSSshManagedKeyAlgorithmEd25519) {
+    if (key->algorithm == NSSshManagedKeyAlgorithmMLDSA44Ed25519) {
+        uint8_t raw[NSMLDSA44PublicBytes + 32];
+        size_t mlLength = 0, edLength = 32;
+        success = EVP_PKEY_get_octet_string_param(key->pkey, OSSL_PKEY_PARAM_PUB_KEY,
+                raw, NSMLDSA44PublicBytes, &mlLength) == 1 && mlLength == NSMLDSA44PublicBytes &&
+            EVP_PKEY_get_raw_public_key(key->hybridEd25519, raw + mlLength, &edLength) == 1 && edLength == 32 &&
+            NSSshOutputCString(&encoded, "ssh-mldsa44-ed25519") && NSSshOutputString(&encoded, raw, sizeof(raw));
+    } else if (key->algorithm == NSSshManagedKeyAlgorithmEd25519) {
         uint8_t publicKey[32];
         size_t publicKeyLength = sizeof(publicKey);
         success = EVP_PKEY_get_raw_public_key(key->pkey, publicKey, &publicKeyLength) == 1 &&
@@ -1338,6 +1487,7 @@ static const EVP_MD *NSSshSignatureDigest(
     NSSshManagedSignatureAlgorithm signatureAlgorithm
 ) {
     switch (signatureAlgorithm) {
+        case NSSshManagedSignatureAlgorithmMLDSA44Ed25519:
         case NSSshManagedSignatureAlgorithmEd25519:
             return NULL; // Ed25519 signs the message directly; algorithm matching is checked separately.
         case NSSshManagedSignatureAlgorithmRSASHA256:
@@ -1358,6 +1508,8 @@ static int NSSshSignatureAlgorithmMatches(
 ) {
     return (keyAlgorithm == NSSshManagedKeyAlgorithmEd25519 &&
             signatureAlgorithm == NSSshManagedSignatureAlgorithmEd25519) ||
+        (keyAlgorithm == NSSshManagedKeyAlgorithmMLDSA44Ed25519 &&
+            signatureAlgorithm == NSSshManagedSignatureAlgorithmMLDSA44Ed25519) ||
         (keyAlgorithm == NSSshManagedKeyAlgorithmRSA &&
          (signatureAlgorithm == NSSshManagedSignatureAlgorithmRSASHA256 ||
           signatureAlgorithm == NSSshManagedSignatureAlgorithmRSASHA512 ||
@@ -1394,6 +1546,17 @@ int NSSshManagedKeySign(
         NSSshSetError(errorBuffer, errorBufferLength, "SSH signature algorithm does not match the key");
         return 0;
     }
+    if (algorithm == NSSshManagedSignatureAlgorithmMLDSA44Ed25519) {
+        uint8_t *raw = malloc(NSHybridSignatureBytes);
+        if (raw == NULL || !NSSshHybridSignature(key, message, messageLength, raw, NULL)) {
+            NSSshSensitiveBufferDestroy(raw, NSHybridSignatureBytes);
+            NSSshSetError(errorBuffer, errorBufferLength, "could not sign with hybrid SSH key");
+            return 0;
+        }
+        *output = raw;
+        *outputLength = NSHybridSignatureBytes;
+        return 1;
+    }
     const EVP_MD *digest = NSSshSignatureDigest(key->algorithm, algorithm);
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     EVP_PKEY_CTX *pkeyContext = NULL;
@@ -1425,6 +1588,10 @@ static int NSSshManagedKeyVerifyNative(
     const uint8_t *signature,
     size_t signatureLength
 ) {
+    if (algorithm == NSSshManagedSignatureAlgorithmMLDSA44Ed25519) {
+        return signatureLength == NSHybridSignatureBytes &&
+            NSSshHybridSignature(key, message, messageLength, NULL, signature);
+    }
     const EVP_MD *digest = NSSshSignatureDigest(key->algorithm, algorithm);
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     EVP_PKEY_CTX *pkeyContext = NULL;
@@ -1470,6 +1637,7 @@ int NSSshManagedKeySelfTest(
 void NSSshManagedKeyDestroy(NSSshManagedKey *key) {
     if (key == NULL) return;
     EVP_PKEY_free(key->pkey);
+    EVP_PKEY_free(key->hybridEd25519);
     key->pkey = NULL;
     OPENSSL_cleanse(key, sizeof(*key));
     free(key);

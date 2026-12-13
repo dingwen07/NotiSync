@@ -55,10 +55,13 @@ enum class SshAgentSyncKind {
 }
 
 @Serializable
-enum class SshKeyAlgorithm { SSH_ED25519, SSH_RSA, ECDSA_NISTP256, WEBAUTHN_SK_ECDSA_NISTP256 }
+enum class SshKeyAlgorithm {
+    SSH_ED25519, SSH_RSA, ECDSA_NISTP256, WEBAUTHN_SK_ECDSA_NISTP256, SSH_MLDSA44_ED25519,
+}
 @Serializable
 enum class SshSignatureAlgorithm {
     SSH_ED25519, RSA_SHA2_256, RSA_SHA2_512, ECDSA_NISTP256, WEBAUTHN_SK_ECDSA_NISTP256, RSA_SHA1_LEGACY,
+    SSH_MLDSA44_ED25519,
 }
 @Serializable
 enum class SshKeyOrigin {
@@ -277,8 +280,14 @@ data class SshKeyDescriptor(
             exportCopy?.validationError() != null -> exportCopy.validationError()
             webAuthn?.validationError() != null -> webAuthn.validationError()
             operationalKey.provider == SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED &&
-                algorithm != SshKeyAlgorithm.SSH_ED25519 ->
-                "wrapped operational storage is allowed only for Ed25519"
+                algorithm != SshKeyAlgorithm.SSH_ED25519 && algorithm != SshKeyAlgorithm.SSH_MLDSA44_ED25519 ->
+                "algorithm does not support wrapped operational storage"
+            algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519 &&
+                (origin != SshKeyOrigin.GENERATED || exportCopy != null ||
+                    approvalPolicy != SshApprovalPolicy.ALWAYS_ASK || rememberedNamespaces.isNotEmpty() ||
+                    (operationalKey.provider != SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED &&
+                        operationalKey.provider != SshOperationalKeyProvider.APPLE_KEYCHAIN)) ->
+                "hybrid keys require on-device generation, protected software storage, and approval for every use"
             webAuthnProvider && algorithm != SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 ->
                 "WebAuthn credentials require the ECDSA-SK algorithm"
             algorithm == SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 &&
@@ -371,17 +380,28 @@ data class SshKeysSnapshot(
     @CborLabel(4) val respondingToRequestId: String? = null,
     @CborLabel(5) val keys: List<SshKeyDescriptor>,
     @CborLabel(6) val providerHealth: SshProviderHealth,
+    // Older v1 consumers skip unknown CBOR labels but reject unknown enum values inside keys.
+    // Keep both solicited and unsolicited inventories readable by those consumers.
+    @CborLabel(7) val hybridKeys: List<SshKeyDescriptor> = emptyList(),
 ) {
+    val allKeys: List<SshKeyDescriptor> get() = if (hybridKeys.isEmpty()) keys else keys + hybridKeys
+
     fun validationError(sha256: ((ByteArray) -> ByteArray)? = null): String? = when {
         providerClientId.value.isBlank() -> "providerClientId must not be blank"
         !inventoryGeneration.isSshOperationId() -> "invalid inventory generation"
         revision <= 0 -> "snapshot revision must be positive"
         generatedAt <= 0 -> "snapshot generatedAt must be positive"
         respondingToRequestId != null && !respondingToRequestId.isSshOperationId() -> "invalid responding request id"
-        keys.size > SshAgentLimits.MAX_KEYS_PER_SNAPSHOT -> "too many keys in snapshot"
-        keys.any { it.validationError(sha256) != null } -> "invalid key descriptor"
-        keys.map { it.providerKeyId }.distinct().size != keys.size -> "duplicate provider key id"
-        keys.map { it.publicKeyBlobSha256.toList() }.distinct().size != keys.size ->
+        keys.size + hybridKeys.size > SshAgentLimits.MAX_KEYS_PER_SNAPSHOT -> "too many keys in snapshot"
+        keys.any { it.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519 } ||
+            hybridKeys.any { it.algorithm != SshKeyAlgorithm.SSH_MLDSA44_ED25519 } -> "key in wrong snapshot field"
+        else -> validateKeys(allKeys, sha256)
+    }
+
+    private fun validateKeys(entries: List<SshKeyDescriptor>, sha256: ((ByteArray) -> ByteArray)?): String? = when {
+        entries.any { it.validationError(sha256) != null } -> "invalid key descriptor"
+        entries.distinctBy { it.providerKeyId }.size != entries.size -> "duplicate provider key id"
+        entries.distinctBy { it.publicKeyBlobSha256.toList() }.size != entries.size ->
             "duplicate public key in provider snapshot"
         else -> null
     }
@@ -471,6 +491,8 @@ data class SshSignRequest(
             "public key blob is outside the allowed bounds"
         data.isEmpty() || data.size > SshAgentLimits.MAX_SIGN_DATA_BYTES -> "sign data is outside the allowed bounds"
         flags !in 0..0xffff_ffffL -> "sign flags must fit uint32"
+        requestedSignatureAlgorithm == SshSignatureAlgorithm.SSH_MLDSA44_ED25519 &&
+            (flags != 0L || !confirmationRequired) -> "hybrid signing requires confirmation and zero agent flags"
         !eligibleProviderClientIds.isCanonicalProviderList(requesterClientId) ->
             "eligible provider list must be canonical, bounded, and exclude requester"
         !authorizationGeneration.isSshOperationId() -> "invalid authorization generation"

@@ -59,6 +59,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1807,10 +1808,13 @@ private fun SshKeyDetailSheet(
             }
         }
         item { HorizontalDivider() }
-        if (isWebAuthn) {
+        if (isWebAuthn || key.algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519) {
             item {
                 Text(
-                    stringResource(R.string.ssh_key_provider_webauthn_always_ask_help),
+                    stringResource(
+                        if (isWebAuthn) R.string.ssh_key_provider_webauthn_always_ask_help
+                        else R.string.ssh_key_provider_approval_help_always_ask,
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2345,6 +2349,7 @@ private fun GenerateKeyDialog(
     onGenerate: (SshKeyAlgorithm, Int, String, SshKeyStorageSelection) -> Unit,
 ) {
     var algorithm by rememberSaveable { mutableStateOf(SshKeyAlgorithm.ECDSA_NISTP256) }
+    val hybrid = algorithm == SshKeyAlgorithm.SSH_MLDSA44_ED25519
     var rsaKeySizeBits by rememberSaveable { mutableIntStateOf(DEFAULT_RSA_KEY_SIZE_BITS) }
     val defaultName = stringResource(R.string.ssh_key_provider_generate_default_name)
     var name by rememberSaveable { mutableStateOf(defaultName) }
@@ -2353,19 +2358,26 @@ private fun GenerateKeyDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.ssh_key_provider_generate_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text(stringResource(R.string.ssh_key_provider_key_name)) },
                     singleLine = true,
                 )
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    REGULAR_SSH_KEY_ALGORITHMS.forEachIndexed { index, candidate ->
-                        SegmentedButton(
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    REGULAR_SSH_KEY_ALGORITHMS.forEach { candidate ->
+                        FilterChip(
                             selected = algorithm == candidate,
-                            onClick = { algorithm = candidate },
-                            shape = SegmentedButtonDefaults.itemShape(index, REGULAR_SSH_KEY_ALGORITHMS.size),
+                            onClick = {
+                                algorithm = candidate
+                                if (candidate == SshKeyAlgorithm.SSH_MLDSA44_ED25519) {
+                                    storage = storage.copy(allowExport = false)
+                                }
+                            },
                             label = { Text(candidate.shortDisplayLabel()) },
                         )
                     }
@@ -2383,13 +2395,13 @@ private fun GenerateKeyDialog(
                         }
                     }
                 }
-                SshKeyStorageOptions(storage, { storage = it })
+                SshKeyStorageOptions(storage, { storage = it }, allowExportable = !hybrid)
                 Text(
                     stringResource(
-                        if (!storage.allowExport) {
-                            R.string.ssh_key_provider_generated_device_bound
-                        } else {
-                            R.string.ssh_key_provider_generated_exportable
+                        when {
+                            hybrid -> R.string.ssh_key_provider_generated_hybrid
+                            storage.allowExport -> R.string.ssh_key_provider_generated_exportable
+                            else -> R.string.ssh_key_provider_generated_device_bound
                         },
                     ),
                     style = MaterialTheme.typography.bodySmall,
@@ -2484,6 +2496,7 @@ private fun CenteredSshItem(padded: Boolean = false, content: @Composable () -> 
 
 private fun SshKeyDescriptor.algorithmDisplayLabel(): String = when (algorithm) {
     SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
+    SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> "ML-DSA-44 + Ed25519"
     SshKeyAlgorithm.SSH_RSA -> runCatching {
         (SshPublicKeyCodec.decode(publicKeyBlob).publicKey as RSAPublicKey).modulus.bitLength()
     }.getOrNull()?.let { "RSA $it" } ?: "RSA"
@@ -2491,8 +2504,10 @@ private fun SshKeyDescriptor.algorithmDisplayLabel(): String = when (algorithm) 
     SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 -> "WebAuthn ECDSA-SK P-256"
 }
 
+@Composable
 private fun SshKeyAlgorithm.shortDisplayLabel(): String = when (this) {
     SshKeyAlgorithm.SSH_ED25519 -> "Ed25519"
+    SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> stringResource(R.string.ssh_key_provider_hybrid_short)
     SshKeyAlgorithm.SSH_RSA -> "RSA"
     SshKeyAlgorithm.ECDSA_NISTP256 -> "P-256"
     SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 -> "WebAuthn P-256"
@@ -2505,6 +2520,7 @@ private val REGULAR_SSH_KEY_ALGORITHMS = listOf(
     SshKeyAlgorithm.SSH_ED25519,
     SshKeyAlgorithm.SSH_RSA,
     SshKeyAlgorithm.ECDSA_NISTP256,
+    SshKeyAlgorithm.SSH_MLDSA44_ED25519,
 )
 
 @Composable

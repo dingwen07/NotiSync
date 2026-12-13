@@ -159,13 +159,21 @@ Run checks for the components you change. For example:
 ./gradlew :protocol:jvmTest :protocol-crypto:test :peer-core:test
 
 # Broker and desktop tools
-./gradlew :server:test :notisyncd:test :notisync-gpg:test :notisync-ssh-agent:test
+./gradlew :server:test :notisyncd:test :notisync-gpg:test :ssh-agent-core:test :notisync-ssh-agent:test
 
 # Android unit tests
 ./gradlew :app:testDebugUnitTest
 
 # Android instrumentation tests, with a device or emulator attached
 ./gradlew :app:connectedDebugAndroidTest
+```
+
+On macOS, test the iOS SSH signer with OpenSSH 10.6 or newer on `PATH`. Set `DERIVED_DATA`
+to the app's Xcode build directory after resolving its packages. This check uses disposable
+keys, an in-memory stand-in for Keychain, and `ssh-keygen -Y verify` for hybrid and existing keys.
+
+```bash
+scripts/test-ios-ssh-hybrid.sh "$DERIVED_DATA/SourcePackages/artifacts/openssl-package/OpenSSL/OpenSSL.xcframework/macos-arm64_x86_64"
 ```
 
 On Linux/macOS, `:nsscreen:check` also compiles and tests the native helper. It needs the native

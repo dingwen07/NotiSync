@@ -51,7 +51,7 @@ class ProviderSnapshotStore(private val database: AgentDatabase) {
         require(snapshot.validationError(::sha256) == null) {
             snapshot.validationError(::sha256) ?: "invalid provider snapshot"
         }
-        snapshot.keys.forEach(::validatePublicKey)
+        snapshot.allKeys.forEach(::validatePublicKey)
         val canonicalHash = sha256(ProtocolCodec.encodeToCbor(snapshot))
         return database.transaction { connection ->
             connection.prepareStatement(
@@ -117,7 +117,7 @@ class ProviderSnapshotStore(private val database: AgentDatabase) {
             connection.prepareStatement(
                 "INSERT INTO provider_keys(provider_id, provider_key_id, public_blob_hash, public_blob, descriptor_cbor) VALUES(?,?,?,?,?)",
             ).use { statement ->
-                snapshot.keys.forEach { key ->
+                snapshot.allKeys.forEach { key ->
                     statement.setString(1, authenticatedProvider.value)
                     statement.setString(2, key.providerKeyId)
                     statement.setBytes(3, key.publicKeyBlobSha256)
@@ -254,6 +254,7 @@ class ProviderSnapshotStore(private val database: AgentDatabase) {
         }
         val expectedType = when (descriptor.algorithm) {
             SshKeyAlgorithm.SSH_ED25519 -> SshKeyType.ED25519
+            SshKeyAlgorithm.SSH_MLDSA44_ED25519 -> SshKeyType.MLDSA44_ED25519
             SshKeyAlgorithm.SSH_RSA -> SshKeyType.RSA
             SshKeyAlgorithm.ECDSA_NISTP256 -> SshKeyType.ECDSA_NISTP256
             SshKeyAlgorithm.WEBAUTHN_SK_ECDSA_NISTP256 -> SshKeyType.WEBAUTHN_SK_ECDSA_NISTP256

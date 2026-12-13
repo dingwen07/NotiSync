@@ -55,7 +55,7 @@ internal class PreparedWrappedOperationalUnwrap internal constructor(
     }
 }
 
-/** AES-backed operational provider used only when Android Keystore cannot import an Ed25519 private key. */
+/** Protects software hybrid keys and Ed25519 imports unsupported by direct Android Keystore signing. */
 internal class SshWrappedOperationalKeyVault(private val strongBoxAvailable: Boolean) {
     fun shouldAttemptStrongBox(): Boolean =
         SshKeyStoragePolicy.shouldAttemptWrappedOperationalStrongBox(strongBoxAvailable)

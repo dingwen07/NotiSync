@@ -8,7 +8,8 @@ internal object SshKeyStoragePolicy {
     fun shouldAttemptOperationalStrongBox(
         strongBoxAvailable: Boolean,
         algorithm: SshKeyAlgorithm,
-    ): Boolean = strongBoxAvailable && algorithm != SshKeyAlgorithm.SSH_ED25519
+    ): Boolean = strongBoxAvailable && algorithm != SshKeyAlgorithm.SSH_ED25519 &&
+        algorithm != SshKeyAlgorithm.SSH_MLDSA44_ED25519
 
     fun shouldUseWrappedOperationalFallback(algorithm: SshKeyAlgorithm): Boolean =
         algorithm == SshKeyAlgorithm.SSH_ED25519

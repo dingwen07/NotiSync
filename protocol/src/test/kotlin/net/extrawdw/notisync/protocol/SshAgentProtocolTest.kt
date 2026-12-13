@@ -1,5 +1,7 @@
 package net.extrawdw.notisync.protocol
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.cbor.CborLabel
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -388,6 +390,96 @@ class SshAgentProtocolTest {
             ).validationError(::sha256),
         )
         assertNotNull(key.copy(approvalPolicy = SshApprovalPolicy.ALLOW_REMEMBER).validationError(::sha256))
+    }
+
+    // Model an existing v1 reader that cannot deserialize the new enum name.
+    @Serializable
+    private enum class LegacyAlgorithm { SSH_ED25519 }
+
+    @Serializable
+    private data class LegacyKey(@CborLabel(3) val algorithm: LegacyAlgorithm)
+
+    @Serializable
+    private data class LegacySnapshot(@CborLabel(5) val keys: List<LegacyKey>)
+
+    @Test
+    fun hybridKeysDoNotHideExistingKeysFromV1Readers() {
+        val hybrid = hybridKey()
+        val blob = "classic public key".encodeToByteArray()
+        val classic = hybrid.copy(
+            providerKeyId = id('2'),
+            publicKeyBlob = blob,
+            publicKeyBlobSha256 = sha256(blob),
+            algorithm = SshKeyAlgorithm.SSH_ED25519,
+        )
+        val snapshot = SshKeysSnapshot(
+            providerClientId = providerA,
+            inventoryGeneration = id('3'),
+            revision = 1,
+            generatedAt = 2_000,
+            keys = listOf(classic),
+            providerHealth = SshProviderHealth.HEALTHY,
+            hybridKeys = listOf(hybrid),
+        )
+        val wire = ProtocolCodec.encodeToCbor(snapshot)
+        val decoded = ProtocolCodec.decodeFromCbor<SshKeysSnapshot>(wire)
+        assertNull(decoded.validationError(::sha256))
+        assertEquals(listOf(classic.algorithm, hybrid.algorithm), decoded.allKeys.map { it.algorithm })
+        assertEquals(LegacyAlgorithm.SSH_ED25519, ProtocolCodec.decodeFromCbor<LegacySnapshot>(wire).keys.single().algorithm)
+        val hybridOnly = ProtocolCodec.encodeToCbor(snapshot.copy(keys = emptyList()))
+        assertTrue(ProtocolCodec.decodeFromCbor<LegacySnapshot>(hybridOnly).keys.isEmpty())
+        val classicOnly = ProtocolCodec.encodeToCbor(snapshot.copy(hybridKeys = emptyList()))
+        assertTrue(ProtocolCodec.decodeFromCbor<SshKeysSnapshot>(classicOnly).hybridKeys.isEmpty())
+
+        assertNotNull(snapshot.copy(keys = listOf(hybrid), hybridKeys = emptyList()).validationError())
+        assertNotNull(snapshot.copy(keys = emptyList(), hybridKeys = listOf(classic)).validationError())
+        assertNotNull(snapshot.copy(keys = listOf(classic.copy(providerKeyId = hybrid.providerKeyId))).validationError())
+        val duplicate = hybrid.copy(algorithm = classic.algorithm, providerKeyId = classic.providerKeyId)
+        assertNotNull(snapshot.copy(keys = listOf(duplicate)).validationError(::sha256))
+        val full = List(SshAgentLimits.MAX_KEYS_PER_SNAPSHOT) { classic }
+        assertEquals("too many keys in snapshot", snapshot.copy(keys = full).validationError())
+    }
+
+    @Test
+    fun hybridKeysRequireProtectedLocalGenerationAndExplicitApproval() {
+        val key = hybridKey()
+        val apple = SshOperationalKeyProtection(
+            SshOperationalKeyProvider.APPLE_KEYCHAIN, SshStorageSecurityLevel.KEYCHAIN,
+            SshUserVerificationPolicy.NONE, strongBoxAttempted = false, strongBoxFallback = false,
+        )
+        assertNull(key.validationError(::sha256))
+        assertNull(key.copy(operationalKey = apple).validationError(::sha256))
+        val direct = key.operationalKey.copy(provider = SshOperationalKeyProvider.ANDROID_KEYSTORE_PRIVATE_KEY)
+        assertNotNull(key.copy(operationalKey = direct).validationError())
+        assertNotNull(key.copy(origin = SshKeyOrigin.AGENT_ADD).validationError())
+        assertNotNull(key.copy(approvalPolicy = SshApprovalPolicy.ALLOW_REMEMBER).validationError())
+        val remembered = SshRememberedNamespace(requester, id('6'), 1, listOf(SshRememberScope.PEER))
+        assertNotNull(key.copy(rememberedNamespaces = listOf(remembered)).validationError())
+        val export = SshExportCopyProtection(
+            SshStorageSecurityLevel.TRUSTED_ENVIRONMENT, SshExportCopyBackendPolicy.TEE_ONLY,
+            SshExportCopyAuthentication.STRONG_BIOMETRIC_OR_DEVICE_CREDENTIAL_PER_USE,
+            strongBoxAttempted = false, strongBoxFallback = false,
+        )
+        assertNotNull(key.copy(exportCopy = export).validationError())
+    }
+
+    private fun hybridKey(): SshKeyDescriptor {
+        val blob = "hybrid public key".encodeToByteArray()
+        return SshKeyDescriptor(
+            providerKeyId = id('1'),
+            publicKeyBlob = blob,
+            publicKeyBlobSha256 = sha256(blob),
+            algorithm = SshKeyAlgorithm.SSH_MLDSA44_ED25519,
+            displayName = "Hybrid",
+            origin = SshKeyOrigin.GENERATED,
+            operationalKey = SshOperationalKeyProtection(
+                SshOperationalKeyProvider.ANDROID_KEYSTORE_AES_WRAPPED, SshStorageSecurityLevel.TRUSTED_ENVIRONMENT,
+                SshUserVerificationPolicy.NONE, strongBoxAttempted = false, strongBoxFallback = false,
+            ),
+            exportCopy = null,
+            approvalPolicy = SshApprovalPolicy.ALWAYS_ASK,
+            createdAt = 1_000,
+        )
     }
 
     private fun validKeysRequest() = SshKeysRequest(
