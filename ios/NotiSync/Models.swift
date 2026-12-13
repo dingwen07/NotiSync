@@ -145,6 +145,8 @@ final class InboxNotification {
     var localNotificationId: String
     var deliveryMode: String
     var isDismissed: Bool
+    /// Permission to sync dismissal, including for Inbox-only posts. Unknown for older rows.
+    var isClearable: Bool?
     var iconURL: URL?
     /// SHA-256 of the decrypted launcher icon (Android-origin apps have no public App Store URL); used to
     /// read the bytes from the shared `AssetCache`. `iconAssetRefData` is the encoded `AssetRefSnapshot`
@@ -174,6 +176,7 @@ final class InboxNotification {
         localNotificationId: String,
         deliveryMode: String,
         isDismissed: Bool = false,
+        isClearable: Bool? = nil,
         iconURL: URL? = nil,
         iconAssetHash: String? = nil,
         iconAssetRefData: Data? = nil
@@ -199,6 +202,7 @@ final class InboxNotification {
         self.localNotificationId = localNotificationId
         self.deliveryMode = deliveryMode
         self.isDismissed = isDismissed
+        self.isClearable = isClearable
         self.iconURL = iconURL
         self.iconAssetHash = iconAssetHash
         self.iconAssetRefData = iconAssetRefData

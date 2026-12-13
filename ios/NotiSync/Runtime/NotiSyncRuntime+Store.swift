@@ -29,10 +29,10 @@ extension NotiSyncRuntime {
     /// settings row — three commits without this) into a single SQLite commit at the end of `body`. Nested
     /// scopes each commit at their own boundary, so an inner `receiveEnvelope`'s save-before-ack contract
     /// holds even when an outer drain loop is also batching (the outer commit then finds no changes).
-    func withCoalescedSaves<T>(_ body: () async -> T) async -> T {
-        let result = await SaveCoalescing.$isActive.withValue(true, operation: body)
-        persistModelContext(nil)
-        return result
+    @discardableResult
+    func withCoalescedSaves(_ body: () async -> Void) async -> Bool {
+        await SaveCoalescing.$isActive.withValue(true, operation: body)
+        return persistModelContext(nil)
     }
 
     @discardableResult
@@ -298,14 +298,19 @@ extension NotiSyncRuntime {
         }
     }
 
-    func upsertInbox(_ n: CapturedNotification, messageId: String, identifier: String, deliveryMode: String) {
+    /// Returns true when this delivery inserted a new Inbox row.
+    @discardableResult
+    func upsertInbox(_ n: CapturedNotification, messageId: String, identifier: String, deliveryMode: String) -> Bool {
+        guard let modelContext else { return false }
         let iconRef = n.appIcon ?? n.largeIcon
         let iconRefData = iconRef.flatMap { try? JSONEncoder().encode(AssetRefSnapshot($0)) }
         var shouldRefreshIcons = false
-        if let existing = fetchNotification(messageId: messageId) {
+        let existing = fetchNotification(messageId: messageId)
+        if let existing {
             existing.receivedAt = .now
             searchIndex.touch(messageId: messageId, receivedAt: existing.receivedAt)
             existing.deliveryMode = deliveryMode
+            if let isClearable = n.isClearable { existing.isClearable = isClearable }
             if existing.originPlatform == nil {
                 existing.originPlatform = n.originPlatform.rawValue
             }
@@ -341,18 +346,15 @@ extension NotiSyncRuntime {
                 category: n.category.rawValue,
                 importance: n.importance.rawValue,
                 postTime: Date(timeIntervalSince1970: TimeInterval(n.postTime) / 1000), receivedAt: .now,
-                localNotificationId: identifier, deliveryMode: deliveryMode,
+                localNotificationId: identifier, deliveryMode: deliveryMode, isClearable: n.isClearable,
                 iconAssetHash: iconRef?.assetHash, iconAssetRefData: iconRefData)
-            // Index only what persists: with no context (pre-configure) the row is dropped, and a
-            // phantom index entry would surface unopenable search hits until the next reconcile.
-            if let modelContext {
-                modelContext.insert(inserted)
-                searchIndex.insert(InboxSearchEntry(inserted))
-            }
+            modelContext.insert(inserted)
+            searchIndex.insert(InboxSearchEntry(inserted))
         }
         saveModelContext()
         bumpInboxRevision()
         if shouldRefreshIcons { bumpIconRevision() }
+        return existing == nil
     }
 
     /// Activity rows stay persisted but bounded — drop the oldest past the cap so the diagnostic log
@@ -469,15 +471,19 @@ extension NotiSyncRuntime {
     }
 
     @discardableResult
-    func markDismissed(sourceClientId: String, sourceKey: String) -> Bool {
-        guard let modelContext else { return false }
+    func markDismissed(sourceClientId: String, sourceKey: String) -> InboxDismissal? {
+        guard let modelContext else { return nil }
         let descriptor = FetchDescriptor<InboxNotification>(
             predicate: #Predicate { $0.sourceClientId == sourceClientId && $0.sourceKey == sourceKey })
-        guard let rows = try? modelContext.fetch(descriptor), !rows.isEmpty else { return false }
-        rows.forEach { $0.isDismissed = true }
+        guard let rows = try? modelContext.fetch(descriptor), !rows.isEmpty else { return nil }
+        var source = InboxDismissal()
+        for row in rows {
+            source.include(postTime: row.postTime, isClearable: row.isClearable)
+            row.isDismissed = true
+        }
         saveModelContext(modelContext)
         bumpInboxRevision()
-        return true
+        return source
     }
 
     /// Delete every Inbox notification from local storage (the Inbox "Delete All" action). Storage-only — it

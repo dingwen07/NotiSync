@@ -84,11 +84,10 @@ import net.extrawdw.notisync.peer.channel.PreparedInbound
 import net.extrawdw.notisync.peer.channel.SecureChannel
 import net.extrawdw.apps.notisync.data.MessageStore
 import net.extrawdw.apps.notisync.domain.MirrorEngine
-import net.extrawdw.apps.notisync.domain.RenderPhase
+import net.extrawdw.apps.notisync.domain.QuietHoursPolicy
 import net.extrawdw.apps.notisync.domain.OriginalActionPerformer
 import net.extrawdw.apps.notisync.domain.OriginalCanceler
 import net.extrawdw.apps.notisync.domain.isFreshCall
-import net.extrawdw.apps.notisync.domain.isRingingCall
 import net.extrawdw.apps.notisync.foundation.FoundationEngine
 import net.extrawdw.notisync.peer.foundation.RotationManager
 import net.extrawdw.notisync.peer.foundation.TrustPeerDirectory
@@ -154,6 +153,7 @@ import net.extrawdw.notisync.peer.transport.ifKnown
 import net.extrawdw.apps.notisync.trust.DurableTrustMutations
 import net.extrawdw.apps.notisync.trust.TrustActionReceiver
 import net.extrawdw.apps.notisync.work.EpochMaintenanceWorker
+import net.extrawdw.apps.notisync.work.MirrorExpiryWorker
 import net.extrawdw.apps.notisync.work.RelayDrainWorker
 import net.extrawdw.apps.notisync.data.InboxInsertResult
 import net.extrawdw.notisync.protocol.Capability
@@ -265,6 +265,8 @@ class AppGraph(private val app: Application) {
 
     lateinit var settings: SettingsRepository
         private set
+    internal lateinit var quietHours: QuietHoursPolicy
+        private set
     lateinit var trust: TrustStore
         private set
     /** Notification-suppression filters peers asked this device to apply (DATA_SYNC FILTER), keyed by requester. */
@@ -273,8 +275,6 @@ class AppGraph(private val app: Application) {
     lateinit var notificationForwarding: NotificationForwardingStore
         private set
     lateinit var transport: BrokerClient
-        private set
-    lateinit var poster: RemoteNotificationPoster
         private set
 
     /** Plays the incoming-call ringtone + vibration for ringing call mirrors (which are posted silent). */
@@ -427,7 +427,9 @@ class AppGraph(private val app: Application) {
         // TrustStore opens + verifies the signed roster (SQLite-backed) — the other notable cold-start cost.
         initSpan.metric("truststore_open_ms", (System.nanoTime() - trustStartNanos) / 1_000_000)
         appSelection = AppSelectionRepository(scope, operationalApplicationState)
-        appConfig = AppConfigRepository(scope, operationalApplicationState)
+        val apps = AppConfigRepository(scope, operationalApplicationState)
+        appConfig = apps
+        quietHours = QuietHoursPolicy(settings, apps)
         notificationFilters = NotificationFilterStore(scope, operationalApplicationState)
         notificationForwarding = NotificationForwardingStore(ds)
         screenMirrorAuthorizations = ScreenMirrorAuthorizationStore(operationalApplicationState)
@@ -510,7 +512,7 @@ class AppGraph(private val app: Application) {
             }
         }
         mediaSessions = media
-        poster = RemoteNotificationPoster(
+        val poster = RemoteNotificationPoster(
             app, assetCache, resolver,
             deviceNameOf = { id -> if (id == identity.clientId) settings.deviceName.value else trust.displayName(id) },
             shareIphoneAppChannels = { settings.shareIphoneAppChannels.value },
@@ -820,7 +822,11 @@ class AppGraph(private val app: Application) {
             lifecycleStore = messageStore,
             notificationFilters = notificationFilters, // honor peers' suppression requests when forwarding
             notificationForwarding = notificationForwarding,
+            quietHours = quietHours,
         )
+        mirror.lifecycle.startExpiryTracking(poster.postedExpirations()) { needed ->
+            MirrorExpiryWorker.setScheduled(app, needed)
+        }
         mirrorEngine = mirror
         // iOS notification bridge (ANCS over BLE): a discovered-app registry (per-bundle-id opt-in) and the
         // BLE manager that turns ANCS events into CapturedNotifications, then dispatches them to local display
@@ -854,11 +860,10 @@ class AppGraph(private val app: Application) {
             mediaMirrorEnabled = { settings.iosMediaMirror.value },
             captureToMesh = { notif -> mirror.captureLocal(notif) },
             sendQuietToMesh = { notif -> mirror.sendNotificationViaDataSync(notif) },
-            renderLocal = { notif, silent ->
-                poster.render(notif, silent, if (silent) RenderPhase.REPLAY else RenderPhase.INITIAL)
-            },
-            clearLocal = { cid, key -> poster.clear(cid, key) },
-            dismissMesh = { cid, key -> mirror.dismissLocal(cid, key) },
+            quietHours = quietHours,
+            renderLocal = mirror.lifecycle::renderLocal,
+            clearLocal = mirror.lifecycle::clearLocal,
+            dismissMesh = mirror::sourceRemoved,
         )
         // Turning the iPhone-media switch OFF tears the now-playing card down live (local + mesh), like the
         // ringer master switch above — not just for future sessions.
@@ -1719,7 +1724,8 @@ class AppGraph(private val app: Application) {
             channelId = "notisync_test",
             channelName = "NotiSync Test"
         )
-        val withAppIcon = graphicsPipeline?.attachAppIcon(notif) ?: notif
+        val capture = quietHours.atCapture(notif)
+        val withAppIcon = graphicsPipeline?.attachAppIcon(capture) ?: capture
         mirror.captureLocal(withAppIcon)
     }
 

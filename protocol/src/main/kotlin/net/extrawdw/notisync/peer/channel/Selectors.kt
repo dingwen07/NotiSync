@@ -33,6 +33,8 @@ sealed interface Recipients {
         /** Reject legacy peers that do not advertise capability-routing support. Default false keeps
          * existing Android routing source-compatible; callers such as nsrun periodic updates set true. */
         val requireCapabilityRoutingV1: Boolean = false,
+        /** Optional platform allow-list, applied to both legacy and capability-routed peers. */
+        val includedPlatforms: Set<String> = emptySet(),
     ) : Recipients
 
     /** A single own device by id (unicast: card / asset repair). */

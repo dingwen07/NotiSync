@@ -40,6 +40,7 @@ import net.extrawdw.apps.notisync.analytics.perfSpan
 import net.extrawdw.apps.notisync.data.PerAppConfig
 import net.extrawdw.apps.notisync.domain.OriginalActionPerformer
 import net.extrawdw.apps.notisync.domain.OriginalCanceler
+import net.extrawdw.apps.notisync.domain.isMediaPlaybackStyle
 import net.extrawdw.notisync.protocol.ActionEvent
 import net.extrawdw.notisync.protocol.ActionKind
 import net.extrawdw.notisync.protocol.CallType
@@ -560,7 +561,6 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         }
         val graph = app.graphIfReady ?: return
         val eng = graph.mirrorEngine ?: return
-        val clientId = graph.clientId ?: return
         // Debounce: apps that update by cancel+repost re-post within the window, which cancels this
         // (see onNotificationPosted). Only a genuine removal commits the dismissal + clears the dedup
         // signature, so cancel+repost of identical content neither flickers nor leaves a stale mirror.
@@ -574,11 +574,11 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             ongoingPending.remove(sbn.key)
             ongoingFlushJobs.remove(sbn.key)?.cancel()
             lastMediaSignature.remove(sbn.key)
-            updatePostTimes.remove(sbn.key)
+            val lastPostTime = updatePostTimes.remove(sbn.key) ?: sbn.postTime
             // Guard only the send, not the debounce delay above (which must stay cancellable so a
             // cancel+repost aborts cleanly): a re-attestation in cooldown throws, and this bare launch
             // would otherwise surface it as an uncaught exception that crashes the scope.
-            runCatching { eng.dismissLocal(clientId, sbn.key) }
+            runCatching { eng.sourceRemoved(sbn.key, maxOf(sbn.postTime, lastPostTime)) }
         }
         pendingDismissals.put(sbn.key, job)?.cancel()
     }
@@ -805,8 +805,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
     private fun dismissAfterContentTap(key: String) {
         val graph = app.graphIfReady ?: return
         val eng = graph.mirrorEngine ?: return
-        val clientId = graph.clientId ?: return
-        graph.scope.launch { runCatching { eng.dismissLocal(clientId, key) } }
+        graph.scope.launch { runCatching { eng.sourceRemoved(key) } }
         runCatching { cancelNotification(key) }
     }
 
@@ -910,9 +909,9 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         // Read the source MediaSession (media notifications only — cheap null for the rest) so the mirror can
         // rebuild a real media session. `this` (the listener service) is a Context able to build a controller.
         val mediaInfo = MediaCapture.read(this, n)
-        val captured = normalizer.normalize(sbn, if (haveRanking) ranking else null, clientId, mediaInfo)
+        val normalized = normalizer.normalize(sbn, if (haveRanking) ranking else null, clientId, mediaInfo)
         val normalizeNanos = System.nanoTime() - normalizeStartNanos
-        if (captured.title.isNullOrBlank() && captured.text.isNullOrBlank() && captured.messages.isEmpty()) {
+        if (normalized.title.isNullOrBlank() && normalized.text.isNullOrBlank() && normalized.messages.isEmpty()) {
             untrackMediaSession(sbn.key)
             return
         }
@@ -923,26 +922,26 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         // never saw. Default is all-channels-ON, so an app with no config suppresses nothing.
         graph.appConfig?.let { ac ->
             ac.recordSeenChannel(
-                sbn.packageName, captured.channelId, captured.channelName,
-                captured.channelGroupId, captured.channelGroupName,
+                sbn.packageName, normalized.channelId, normalized.channelName,
+                normalized.channelGroupId, normalized.channelGroupName,
             )
-            if (ac.isChannelSuppressed(sbn.packageName, captured.channelId, captured.channelGroupId)) {
+            if (ac.isChannelSuppressed(sbn.packageName, normalized.channelId, normalized.channelGroupId)) {
                 untrackMediaSession(sbn.key)
                 return
             }
         }
 
-        val isMediaPlayback = captured.isMediaPlaybackStyle()
+        val isMediaPlayback = normalized.isMediaPlaybackStyle()
         if (isMediaPlayback) trackMediaSession(sbn) else untrackMediaSession(sbn.key)
 
-        val signature = captureSignature(captured)
+        val signature = captureSignature(normalized)
         // Register only once content is non-blank (a blank capture is never mirrored, so it must not be
         // registered — otherwise its later removal would propagate a dismissal for something peers never
         // saw). Always register even when we won't re-send, so dismissals still sync and live dedup works.
         // First-seen vs update, decided BEFORE registering the key below. An ongoing key's FIRST post takes the
         // normal alerting NOTIFICATION path; its later updates are throttled + delivered quietly (see below).
         val firstSeen = sbn.key !in mirroredKeys && sbn.key !in mirroredSummaryKeys
-        if (captured.isGroupSummary) mirroredSummaryKeys.add(sbn.key) else mirroredKeys.add(sbn.key)
+        if (normalized.isGroupSummary) mirroredSummaryKeys.add(sbn.key) else mirroredKeys.add(sbn.key)
         val unchanged = lastSentSignature.put(sbn.key, signature) == signature
         // Skip the SEND for identical re-posts, and for backfilled notifications we already mirrored
         // before a restart (postTime at/under the persisted high-water mark).
@@ -950,6 +949,7 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
         if (backfillCutoff != null && sbn.postTime <= backfillCutoff) return
         graph.settings.updateLastSeenPostTime(sbn.postTime)
 
+        val captured = graph.quietHours.atCapture(normalized)
         // In-place UPDATE: media playback updates (even from clearable/non-ongoing rows) and platform-ongoing
         // notification updates refresh an existing mirror instead of posting a second alert. Media chooses
         // prompt-vs-quiet below; non-media ongoing uses the per-app update interval. The FIRST post fell through
@@ -1004,14 +1004,13 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
             // keeps every peer ringing, and the quiet channel's NORMAL priority can defer for minutes on a
             // dozing receiver (or reorder against the HIGH alerting post). So calls ride the prompt
             // silentUpdate path — HIGH transport, rendered silently in place under the same last-writer-wins
-            // watermark — exactly like a media DRAMATIC change, with no throttle. iOS peers stay excluded,
-            // matching the quiet channel these updates used to ride.
+            // watermark. Opted-in iPhones can record a quiet answer in their Inbox.
             if (isCall) {
                 val update = captured.withUpdatePostTime(sbn.key)
                 graph.scope.launch {
                     runCatching {
                         val withGraphics = graph.graphicsPipeline?.attach(sbn, update) ?: update
-                        eng.sendOngoingUpdatePrompt(withGraphics, allowIos = false)
+                        eng.sendOngoingUpdatePrompt(withGraphics, allowIos = cfg.mirrorOngoingToIos)
                     }
                 }
                 return
@@ -1151,9 +1150,6 @@ class NotiSyncListenerService : NotificationListenerService(), OriginalCanceler,
 
     private data class PendingGroupKey(val packageName: String, val groupKey: String)
 }
-
-internal fun CapturedNotification.isMediaPlaybackStyle(): Boolean =
-    style == NotificationStyle.MEDIA || style == NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW
 
 internal fun shouldUseUpdatePath(sourceIsOngoing: Boolean, isMediaPlayback: Boolean, firstSeen: Boolean): Boolean =
     !firstSeen && (sourceIsOngoing || isMediaPlayback)

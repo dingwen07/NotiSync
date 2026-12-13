@@ -46,6 +46,7 @@ data class PerAppConfig(
     /** RECEIVER-side: play the ringtone + vibration ([CallRinger]) for this app's mirrored incoming calls.
      *  Default ON. When off, the call still mirrors and pops up — it just doesn't ring on this device. */
     val ringForCalls: Boolean = true,
+    val quietHours: QuietHoursOverride = QuietHoursOverride(),
 )
 
 /**

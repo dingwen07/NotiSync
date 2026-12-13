@@ -151,6 +151,27 @@ class TrustPeerDirectoryTest {
     }
 
     @Test
+    fun platformAllowListTargetsTheSameAudienceForDeliveryAndKeyRepair() {
+        val display = setOf(Capability.DISPLAY)
+        val peers = listOf(
+            peer("legacy", display).copy(platform = "iOS"),
+            peer("current", display + Capability.CAPABILITY_ROUTING_V1).copy(platform = "IOS"),
+            peer("android", display).copy(platform = "android"),
+            peer("unidentified", display).copy(platform = ""),
+            peer("excluded", display).copy(platform = "ios"),
+        )
+        val scope = Recipients.OwnMeshFiltered(
+            includedPlatforms = setOf("ios"),
+            excluded = setOf(peers.last().clientId),
+            requiredCapabilities = display,
+        )
+        val keyless = peers.map { KeylessPeerMetadata(it.clientId, it.ownDevice, it.platform, it.capabilities) }
+        val expected = peers.take(2).map { it.clientId }.toSet()
+        assertEquals(expected, TrustPeerDirectory(FakeTrustState(peers)).recipients(scope).map { it.clientId }.toSet())
+        assertEquals(expected, TrustPeerDirectory(FakeTrustState(emptyList(), keyless)).unsealableRecipients(scope))
+    }
+
+    @Test
     fun ownMeshRepairsOnlyKeylessOwnDevices() {
         val own = keylessPeer("own", ownDevice = true)
         val other = keylessPeer("other", ownDevice = false)

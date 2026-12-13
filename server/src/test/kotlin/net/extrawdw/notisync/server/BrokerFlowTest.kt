@@ -1324,10 +1324,16 @@ class BrokerFlowTest {
         assertNotNull(captured.last()[RelayWire.ACCEPTED_AT_PUSH_KEY])
         assertEquals("1", captured.last()["pnc"])
 
+        // NORMAL notifications use background delivery, so they do not wake the NSE to drain dismissals.
+        val normal = sealed(MessageType.NOTIFICATION, "01J0PNCN003", 4L, notifBody)
+        broker.send(ProtocolCodec.encodeToCbor(normal), normal, Urgency.NORMAL)
+        assertEquals(MessageType.NOTIFICATION.name, captured.last()["mtyp"])
+        assertNull(captured.last()["pnc"])
+
         // Once the dismissal is drained (acked), the hint disappears — the DATA_SYNC alone never re-arms it.
         assertEquals(1, broker.ackMany(recipient.clientId, listOf("01J0PNCD001")))
         broker.ackMany(recipient.clientId, listOf("01J0PNCN001"))
-        val second = sealed(MessageType.NOTIFICATION, "01J0PNCN002", 4L, notifBody)
+        val second = sealed(MessageType.NOTIFICATION, "01J0PNCN002", 5L, notifBody)
         broker.send(ProtocolCodec.encodeToCbor(second), second, Urgency.HIGH)
         assertEquals(MessageType.NOTIFICATION.name, captured.last()["mtyp"])
         assertNull(captured.last()["pnc"])

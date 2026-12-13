@@ -80,6 +80,14 @@ fun SettingsScreen(onOpenAbout: () -> Unit) {
         DesktopApplicationRegistryScreen(onDismiss = { showDesktopApplications = false })
     }
     val scope = rememberCoroutineScope()
+    val globalQuietHours by graph.settings.globalQuietHours.collectAsStateWithLifecycle()
+    val quietDeliveryBehavior by graph.settings.quietDeliveryBehavior.collectAsStateWithLifecycle()
+    var showQuietHours by rememberSaveable { mutableStateOf(false) }
+    if (showQuietHours) QuietHoursGlobalDialog(
+        windows = globalQuietHours,
+        onSave = { scope.launch { graph.settings.setGlobalQuietHours(it) } },
+        onDismiss = { showQuietHours = false },
+    )
     val brokerUrl by graph.settings.brokerUrl.collectAsStateWithLifecycle()
     val deviceName by graph.settings.deviceName.collectAsStateWithLifecycle()
     val batchLow by graph.settings.batchLowPriority.collectAsStateWithLifecycle()
@@ -185,6 +193,12 @@ fun SettingsScreen(onOpenAbout: () -> Unit) {
                 )
             }
             item { SettingsSectionHeader(R.string.settings_section_notifications) }
+            item { QuietHoursRow(quietHoursSummary(globalQuietHours)) { showQuietHours = true } }
+            item {
+                QuietDeliveryBehaviorControl(quietDeliveryBehavior) { behavior ->
+                    scope.launch { graph.settings.setQuietDeliveryBehavior(behavior) }
+                }
+            }
             item {
                 ToggleRow(
                     stringResource(R.string.settings_call_ringer),

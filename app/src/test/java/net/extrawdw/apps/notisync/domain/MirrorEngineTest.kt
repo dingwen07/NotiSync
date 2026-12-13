@@ -6,6 +6,9 @@ import kotlinx.coroutines.runBlocking
 import net.extrawdw.apps.notisync.channel.InboundMessage
 import net.extrawdw.apps.notisync.channel.SecureChannel
 import net.extrawdw.apps.notisync.data.ActivityEvent
+import net.extrawdw.apps.notisync.data.QuietHoursDirection
+import net.extrawdw.apps.notisync.data.QuietHoursWindow
+import net.extrawdw.apps.notisync.data.QuietDeliveryBehavior
 import net.extrawdw.apps.notisync.data.ActivityLog
 import net.extrawdw.apps.notisync.testsupport.testChannel
 import net.extrawdw.apps.notisync.testsupport.CapturingTransport
@@ -37,7 +40,11 @@ import net.extrawdw.notisync.protocol.OriginPlatform
 import net.extrawdw.notisync.protocol.PrivateAssetRef
 import net.extrawdw.notisync.protocol.ProtocolCodec
 import net.extrawdw.notisync.protocol.crypto.EnvelopeCrypto
+import net.extrawdw.notisync.protocol.Envelope
+import net.extrawdw.notisync.protocol.SendResult
+import net.extrawdw.notisync.protocol.Transport
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,14 +54,18 @@ class MirrorEngineTest {
     private class RecordingRenderer : MirrorRenderer {
         var renders = 0
         var silentRenders = 0
+        var lastPhase: RenderPhase? = null
         val cleared = mutableListOf<Pair<ClientId, String>>()
-        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase) {
+        val clearedRingingCalls = mutableListOf<Pair<ClientId, String>>()
+        override fun render(notif: CapturedNotification, silent: Boolean, phase: RenderPhase, expiresAt: Long?) {
             renders++
+            lastPhase = phase
             if (silent) silentRenders++
         }
 
-        override fun clear(sourceClientId: ClientId, sourceKey: String) {
-            cleared.add(sourceClientId to sourceKey)
+        override fun clear(sourceClientId: ClientId, sourceKey: String, ringingOnly: Boolean) {
+            val calls = if (ringingOnly) clearedRingingCalls else cleared
+            calls.add(sourceClientId to sourceKey)
         }
     }
 
@@ -115,8 +126,12 @@ class MirrorEngineTest {
         myHpkePrivate: ByteArray,
         trust: FakeTrustState,
         renderer: MirrorRenderer,
-        transport: CapturingTransport = CapturingTransport(),
+        transport: Transport = CapturingTransport(),
         activityLog: ActivityLog = ActivityLog(),
+        quietHours: QuietHoursPolicy = QuietHoursPolicy(),
+        assetResolver: AssetResolver? = null,
+        ackIndex: MirrorAckIndex? = null,
+        now: () -> Long = { System.currentTimeMillis() },
     ): Pair<SecureChannel, MirrorEngine> {
         val channel = testChannel(me, myHpkePrivate, trust, transport)
         val mirror = MirrorEngine(
@@ -125,9 +140,445 @@ class MirrorEngineTest {
             activityLog = activityLog,
             scope = CoroutineScope(Dispatchers.Unconfined),
             activityText = TestActivityText,
+            quietHours = quietHours,
+            assetResolver = assetResolver,
+            ackIndex = ackIndex,
+            now = now,
         )
         mirror.register()
         return channel to mirror
+    }
+
+    @Test
+    fun quietAnswerFanoutKeepsTheDeliveredAudienceWhenTheOtherFails() = runBlocking<Unit> {
+        val me = newSigner()
+        val android = newSigner()
+        val ios = newSigner()
+        val routedDisplay = listOf(Capability.DISPLAY, Capability.CAPABILITY_ROUTING_V1)
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(
+                peerOf(android, newHpke().publicKeyset, capabilities = routedDisplay +
+                    listOf(Capability.DISPLAY_NOTIFICATION_UPDATES, Capability.PUSH_FILTERING)),
+                peerOf(ios, newHpke().publicKeyset, platform = "iOS", capabilities = routedDisplay),
+            )
+        }
+        val capturing = CapturingTransport()
+        var failing = setOf(Urgency.HIGH)
+        val transport = object : Transport by capturing {
+            override suspend fun send(envelope: Envelope, urgency: Urgency): SendResult {
+                check(urgency !in failing) { "$urgency transport offline" }
+                return capturing.send(envelope, urgency)
+            }
+        }
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport)
+        val answered = iosNotif(me.clientId).copy(
+            category = MirrorCategory.CALL, callType = CallType.ONGOING, quietDelivery = true,
+        )
+
+        // The live Android audience fails; the iPhone Inbox copy is still delivered and counted.
+        assertEquals(1, mirror.captureLocal(answered))
+        assertEquals(listOf(ios.clientId), capturing.envelopes.single().recipientIds())
+        assertEquals(Urgency.NORMAL, capturing.sent.single().second)
+
+        // With nothing delivered, the first failure surfaces to the caller.
+        failing = setOf(Urgency.HIGH, Urgency.NORMAL)
+        assertThrows(IllegalStateException::class.java) { runBlocking { mirror.captureLocal(answered) } }
+    }
+
+    @Test
+    fun quietHoursStampCaptureAndDataSyncWithoutChangingTheirMessageTypes() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val peerHpke = newHpke()
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(peerOf(peer, peerHpke.publicKeyset, ownDevice = true, platform = "android"))
+        }
+        val transport = CapturingTransport()
+        var quiet = true
+        val policy = QuietHoursPolicy(globalWindows = {
+            if (quiet) listOf(QuietHoursWindow(0, 1440)) else emptyList()
+        })
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport, quietHours = policy)
+        for (duringQuietHours in listOf(true, false)) {
+            quiet = duringQuietHours
+            val notification = policy.atCapture(sampleNotif(me.clientId))
+            // Neither transport may reevaluate the source schedule after a boundary or settings change.
+            quiet = !duringQuietHours
+            mirror.captureLocal(notification)
+            val (postEnvelope, urgency) = transport.sent.last()
+            assertEquals(MessageType.NOTIFICATION, postEnvelope.typ)
+            assertEquals(if (duringQuietHours) Urgency.NORMAL else Urgency.HIGH, urgency)
+            assertEquals(notification.copy(quietDelivery = duringQuietHours), ProtocolCodec.decodeFromCbor<CapturedNotification>(
+                EnvelopeCrypto.open(postEnvelope, peer.clientId, peerHpke.privateKeyset)))
+
+            mirror.sendNotificationViaDataSync(notification)
+            val (syncEnvelope, syncUrgency) = transport.sent.last()
+            assertEquals(MessageType.DATA_SYNC, syncEnvelope.typ)
+            assertEquals(Urgency.NORMAL, syncUrgency)
+            val sync = ProtocolCodec.decodeFromCbor<DataSync>(
+                EnvelopeCrypto.open(syncEnvelope, peer.clientId, peerHpke.privateKeyset))
+            assertEquals(notification.copy(quietDelivery = duringQuietHours), sync.notification)
+        }
+    }
+
+    @Test
+    fun quietAnswersReachLiveAndroidMirrorsAndEligibleIphoneInboxesAtDistinctPriorities() = runBlocking {
+        val me = newSigner()
+        val android = newSigner()
+        val androidKey = newHpke()
+        val ios = newSigner()
+        val iosKey = newHpke()
+        val routedDisplay = listOf(Capability.DISPLAY, Capability.CAPABILITY_ROUTING_V1)
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(
+                peerOf(android, androidKey.publicKeyset, capabilities = routedDisplay +
+                    listOf(Capability.DISPLAY_NOTIFICATION_UPDATES, Capability.PUSH_FILTERING)),
+                peerOf(ios, iosKey.publicKeyset, platform = "iOS", capabilities = routedDisplay),
+            )
+        }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport)
+        val ancs = iosNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = CallType.ONGOING)
+        val local = sampleNotif(me.clientId).copy(category = MirrorCategory.CALL, isForegroundService = true)
+        for (call in listOf(ancs, local)) {
+            for (allowIos in listOf(true, false)) {
+                transport.sent.clear()
+                val marked = call.copy(quietDelivery = true)
+                val prompt = call.originPlatform == OriginPlatform.ANDROID_LOCAL
+                val count = if (prompt) mirror.sendOngoingUpdatePrompt(marked, allowIos)
+                    else mirror.captureLocal(marked, excludeIos = !allowIos)
+                assertEquals(if (allowIos) 2 else 1, count)
+                assertEquals(count, transport.sent.size)
+                for ((recipient, key, expectedUrgency) in listOf(
+                    Triple(android, androidKey, Urgency.HIGH), Triple(ios, iosKey, Urgency.NORMAL),
+                )) {
+                    if (recipient == ios && !allowIos) continue
+                    val (envelope, urgency) = transport.sent.single { recipient.clientId in it.first.recipientIds() }
+                    assertEquals(listOf(recipient.clientId), envelope.recipientIds())
+                    assertEquals(expectedUrgency, urgency)
+                    assertEquals(MessageType.NOTIFICATION, envelope.typ)
+                    assertEquals(marked.copy(silentUpdate = prompt), ProtocolCodec.decodeFromCbor<CapturedNotification>(
+                        EnvelopeCrypto.open(envelope, recipient.clientId, key.privateKeyset)))
+                }
+            }
+        }
+
+        for (call in listOf(local, local.copy(quietDelivery = true, isForegroundService = false))) {
+            transport.sent.clear()
+            mirror.sendOngoingUpdatePrompt(call, allowIos = true)
+            assertEquals(listOf(android.clientId), transport.envelopes.single().recipientIds())
+        }
+    }
+
+    @Test
+    fun captureLocalKeepsMissedCallsAndVoicemailNormalDuringQuietHoursAndIncludesIos() = runBlocking {
+        val me = newSigner()
+        val android = newSigner()
+        val androidHpke = newHpke()
+        val ios = newSigner()
+        val iosHpke = newHpke()
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(
+                peerOf(android, androidHpke.publicKeyset, ownDevice = true, platform = "android"),
+                peerOf(ios, iosHpke.publicKeyset, ownDevice = true, platform = "ios"),
+            )
+        }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(
+            me, newHpke().privateKeyset, trust, RecordingRenderer(), transport,
+        )
+        val notifications = listOf(
+            iosNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = null, text = "Missed call"),
+            iosNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = null, text = "Voicemail"),
+            sampleNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = null, isForegroundService = false),
+        )
+        for (notification in notifications) {
+            transport.sent.clear()
+            assertEquals(2, mirror.captureLocal(notification.copy(quietDelivery = true)))
+            val (envelope, urgency) = transport.sent.single()
+            assertEquals(setOf(android.clientId, ios.clientId), envelope.recipientIds().toSet())
+            assertEquals(MessageType.NOTIFICATION, envelope.typ)
+            assertEquals(Urgency.NORMAL, urgency)
+            for ((recipient, hpke) in listOf(android.clientId to androidHpke, ios.clientId to iosHpke)) {
+                assertEquals(
+                    notification.copy(quietDelivery = true),
+                    ProtocolCodec.decodeFromCbor<CapturedNotification>(
+                        EnvelopeCrypto.open(envelope, recipient, hpke.privateKeyset),
+                    ),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun quietHoursKeepPromptMediaAndCallUpdatesHigh() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val peerHpke = newHpke()
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(peerOf(peer, peerHpke.publicKeyset, ownDevice = true, platform = "android"))
+        }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport)
+        val base = sampleNotif(me.clientId)
+        val cases = listOf(
+            base.copy(style = NotificationStyle.MEDIA),
+            base.copy(callType = CallType.INCOMING),
+            base.copy(callType = CallType.ONGOING),
+            base.copy(style = NotificationStyle.CALL),
+            base.copy(category = MirrorCategory.CALL, isForegroundService = false),
+            iosNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = null),
+            iosNotif(me.clientId).copy(category = MirrorCategory.CALL, callType = CallType.ONGOING),
+            base.copy(category = MirrorCategory.CALL, isForegroundService = true),
+        )
+        for (notification in cases) {
+            mirror.sendOngoingUpdatePrompt(notification.copy(quietDelivery = true), allowIos = false)
+            val (envelope, urgency) = transport.sent.last()
+            assertEquals(MessageType.NOTIFICATION, envelope.typ)
+            assertEquals(Urgency.HIGH, urgency)
+            assertEquals(notification.copy(silentUpdate = true, quietDelivery = true),
+                ProtocolCodec.decodeFromCbor<CapturedNotification>(
+                    EnvelopeCrypto.open(envelope, peer.clientId, peerHpke.privateKeyset)))
+        }
+    }
+
+    @Test
+    fun quietMediaKeepsIosOptInAndUpdateCapabilitiesAndUsesBackgroundApns() = runBlocking {
+        val me = newSigner()
+        val android = newSigner()
+        val legacyIos = newSigner()
+        val capableIos = newSigner()
+        val displayOnlyIos = newSigner()
+        val display = listOf(Capability.DISPLAY, Capability.CAPABILITY_ROUTING_V1)
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(
+                peerOf(android, newHpke().publicKeyset),
+                peerOf(legacyIos, newHpke().publicKeyset, platform = "ios"),
+                peerOf(capableIos, newHpke().publicKeyset, platform = "ios", capabilities = display +
+                    listOf(Capability.PUSH_FILTERING, Capability.DISPLAY_NOTIFICATION_UPDATES)),
+                peerOf(displayOnlyIos, newHpke().publicKeyset, platform = "ios", capabilities = display),
+            )
+        }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport)
+        val media = sampleNotif(me.clientId).copy(style = NotificationStyle.MEDIA, quietDelivery = true)
+        assertEquals(3, mirror.sendOngoingUpdatePrompt(media, allowIos = true))
+        assertEquals(setOf(android.clientId), transport.sent.single { it.second == Urgency.HIGH }.first.recipientIds().toSet())
+        assertEquals(setOf(legacyIos.clientId, capableIos.clientId),
+            transport.sent.single { it.second == Urgency.NORMAL }.first.recipientIds().toSet())
+
+        transport.sent.clear()
+        assertEquals(1, mirror.sendOngoingUpdatePrompt(media, allowIos = false))
+        assertEquals(listOf(android.clientId), transport.envelopes.single().recipientIds())
+    }
+
+    @Test
+    fun quietDeliveryRendersFreshPostsSilentlyAndNeverPromotesRingingUpdates() {
+        val me = newSigner()
+        val peer = newSigner()
+        val peerHpke = newHpke()
+        val myHpke = newHpke()
+        val trust = FakeTrustState().apply {
+            peers.value = listOf(peerOf(peer, peerHpke.publicKeyset, ownDevice = true))
+        }
+        val renderer = RecordingRenderer()
+        val log = ActivityLog()
+        val (channel, mirror) = engine(me, myHpke.privateKeyset, trust, renderer, activityLog = log,
+            now = { 100L })
+        val call = sampleNotif(peer.clientId).copy(callType = CallType.INCOMING,
+            quietDelivery = true, postTime = 100L)
+        channel.deliver(seal(peer, MessageType.NOTIFICATION, ProtocolCodec.encodeToCbor(call),
+            me.clientId, myHpke.publicKeyset, "quiet-post"))
+        assertEquals(RenderPhase.INITIAL, renderer.lastPhase)
+        assertEquals(1, renderer.renders)
+        assertEquals(1, renderer.silentRenders)
+        assertEquals(ActivityEvent.Kind.RECEIVED, log.events.value.single().kind)
+
+        mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = call.copy(sourceKey = "first-update", silentUpdate = true)),
+        )
+        assertEquals(2, renderer.renders)
+        assertEquals(2, renderer.silentRenders)
+        assertEquals(1, log.events.value.size)
+    }
+
+    @Test
+    fun receivingWindowQuietsFreshCallsAndSuppressesMediaWithoutASenderStamp() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        var behavior = QuietDeliveryBehavior.SILENT
+        val policy = QuietHoursPolicy(
+            globalWindows = { listOf(QuietHoursWindow(0, 1440, direction = QuietHoursDirection.RECEIVING)) },
+            behavior = { behavior },
+        )
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer,
+            now = { 100L }, quietHours = policy)
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        val call = sampleNotif(peer.clientId).copy(callType = CallType.INCOMING, postTime = 100L, silentUpdate = true)
+        deliver(call)
+        assertEquals(RenderPhase.UPDATE, renderer.lastPhase)
+        assertEquals(1, renderer.silentRenders)
+        behavior = QuietDeliveryBehavior.SUPPRESS
+        deliver(call.copy(callType = CallType.ONGOING, postTime = 101L))
+        assertEquals(listOf(peer.clientId to call.sourceKey), renderer.clearedRingingCalls)
+        deliver(sampleNotif(peer.clientId).copy(sourceKey = "media", style = NotificationStyle.MEDIA))
+        assertEquals(listOf(peer.clientId to "media"), renderer.cleared)
+        assertEquals(1, renderer.renders)
+    }
+
+    @Test
+    fun suppressedQuietDeliveryAdvancesWatermarkWithoutRenderingFetchingLoggingOrRecordingMirror() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        val resolver = RecordingMissingResolver()
+        val log = ActivityLog()
+        var recordedMirrors = 0
+        val ackIndex = object : MirrorAckIndex {
+            override fun recordMirror(sourceClientId: ClientId, sourceKey: String, messageId: String) { recordedMirrors++ }
+            override fun onDismissed(sourceClientId: ClientId, sourceKey: String) = Unit
+        }
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer,
+            activityLog = log, assetResolver = resolver, ackIndex = ackIndex,
+            quietHours = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS }))
+        val notification = sampleNotif(peer.clientId).copy(postTime = 20L, quietDelivery = true,
+            largeIcon = ref(peer.clientId))
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        deliver(notification)
+        // An older ordinary post cannot resurface after the suppressed delivery.
+        deliver(notification.copy(postTime = 10L, quietDelivery = false))
+        assertEquals(0, renderer.renders)
+        assertTrue(resolver.requested.isEmpty())
+        assertTrue(log.events.value.isEmpty())
+        assertEquals(0, recordedMirrors)
+
+        deliver(notification.copy(postTime = 21L, quietDelivery = false, callType = CallType.INCOMING))
+        assertEquals(1, renderer.renders)
+        assertEquals(listOf(notification.largeIcon), resolver.requested)
+        assertEquals(1, log.events.value.size)
+        assertEquals(1, recordedMirrors)
+        // A stale answer cannot clear the newer ringing mirror; an ordinary quiet post leaves it alone.
+        deliver(notification.copy(postTime = 19L, callType = CallType.ONGOING))
+        deliver(notification.copy(postTime = 22L))
+        assertTrue(renderer.clearedRingingCalls.isEmpty())
+        // The accepted answer stops only the ringing presentation for this source and key.
+        deliver(notification.copy(postTime = 23L, silentUpdate = true, callType = CallType.ONGOING))
+        assertEquals(1, renderer.renders)
+        assertEquals(1, recordedMirrors)
+        assertEquals(listOf(notification.sourceClientId to notification.sourceKey), renderer.clearedRingingCalls)
+        assertTrue(renderer.cleared.isEmpty())
+    }
+
+    @Test
+    fun swipeSyncUsesBothPermissionsAndSurvivesContentChanges() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val keys = newHpke()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, keys.publicKeyset, ownDevice = true)) }
+        val renderer = RecordingRenderer()
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, renderer, transport,
+            quietHours = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS }), now = { 150L })
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        suspend fun swipe(key: String, visible: Boolean, latest: Boolean, hidden: Boolean) {
+            val first = sampleNotif(peer.clientId).copy(sourceKey = key, isClearable = visible, postTime = 100L)
+            deliver(first)
+            deliver(first.copy(postTime = 200L, text = "Updated", isClearable = latest, quietDelivery = hidden))
+            mirror.dismissLocal(peer.clientId, key, syncToMesh = visible)
+        }
+
+        swipe("now-protected", visible = true, latest = false, hidden = true)
+        swipe("was-protected", visible = false, latest = true, hidden = false)
+        assertTrue(transport.sent.isEmpty())
+        swipe("new-text", visible = true, latest = true, hidden = false)
+        swipe("quiet-text", visible = true, latest = true, hidden = true)
+        assertEquals(4, renderer.cleared.size)
+        assertEquals(6, renderer.renders)
+        assertEquals(listOf("new-text", "quiet-text").map { DismissEvent(peer.clientId, it, 200L) },
+            transport.sent.map { (envelope, _) ->
+                ProtocolCodec.decodeFromCbor<DismissEvent>(EnvelopeCrypto.open(envelope, peer.clientId, keys.privateKeyset))
+            })
+    }
+
+    @Test
+    fun sourceRemovalCoversTheLastBridgedPostEvenWhenThePhoneClockIsAhead() = runBlocking {
+        val me = newSigner()
+        val peer = newSigner()
+        val keys = newHpke()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, keys.publicKeyset, ownDevice = true)) }
+        val transport = CapturingTransport()
+        val (_, mirror) = engine(me, newHpke().privateKeyset, trust, RecordingRenderer(), transport, now = { 1_000L })
+        val key = iosNotif(me.clientId).sourceKey
+        mirror.sourceRemoved(key, 2_001L)
+        mirror.sourceRemoved(key, 500L)
+        assertEquals(listOf(2_001L, 1_000L), transport.sent.map { (envelope, _) ->
+            ProtocolCodec.decodeFromCbor<DismissEvent>(
+                EnvelopeCrypto.open(envelope, peer.clientId, keys.privateKeyset),
+            ).dismissedAt
+        })
+    }
+
+    @Test
+    fun suppressedMediaClearsLiveControlsAndAllowsLaterPlayback() {
+        val me = newSigner()
+        val peer = newSigner()
+        val renderer = RecordingRenderer()
+        val policy = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+        val (_, mirror) = engine(me, newHpke().privateKeyset, FakeTrustState(), renderer, quietHours = policy)
+        fun deliver(notif: CapturedNotification) = mirror.onNotificationSync(
+            InboundMessage(peer.clientId, true, MessageType.DATA_SYNC, ByteArray(0)),
+            DataSync(DataSyncKind.NOTIFICATION, notification = notif),
+        )
+        val media = sampleNotif(peer.clientId).copy(style = NotificationStyle.DECORATED_MEDIA_CUSTOM_VIEW,
+            postTime = 10L, mediaIsPlaying = true)
+        deliver(media)
+        val pause = media.copy(silentUpdate = true, quietDelivery = true, mediaIsPlaying = false, postTime = 20L)
+        deliver(pause)
+        assertEquals(1, renderer.renders)
+        assertEquals(listOf(peer.clientId to media.sourceKey), renderer.cleared)
+        deliver(media.copy(postTime = 30L))
+        deliver(pause)
+        assertEquals(2, renderer.renders)
+        assertEquals(1, renderer.cleared.size)
+
+        // A local AMS capture uses the same policy without a mesh envelope or silentUpdate flag.
+        val ams = iosNotif(me.clientId).copy(style = NotificationStyle.MEDIA, quietDelivery = true)
+        mirror.lifecycle.renderLocal(ams, RenderPhase.INITIAL)
+        assertEquals(2, renderer.renders)
+        assertEquals(me.clientId to ams.sourceKey, renderer.cleared.last())
+        assertTrue(renderer.clearedRingingCalls.isEmpty())
+    }
+
+    @Test
+    fun suppressedAncsAnswerClearsOnlyTheMatchingRingingMirror() {
+        val renderer = RecordingRenderer()
+        val policy = QuietHoursPolicy(behavior = { QuietDeliveryBehavior.SUPPRESS })
+        val lifecycle = MirrorLifecycle(renderer, policy)
+        val call = iosNotif(ClientId("bridge")).copy(category = MirrorCategory.CALL, quietDelivery = true)
+        // ANCS also uses the call category for missed calls and voicemail.
+        fun deliver(type: CallType?) {
+            val notif = call.copy(callType = type)
+            lifecycle.renderLocal(notif, RenderPhase.INITIAL)
+        }
+        deliver(null)
+        deliver(CallType.INCOMING)
+        assertTrue(renderer.clearedRingingCalls.isEmpty())
+
+        deliver(CallType.ONGOING)
+        assertEquals(listOf(call.sourceClientId to call.sourceKey), renderer.clearedRingingCalls)
+        assertTrue(renderer.cleared.isEmpty())
+        assertEquals(0, renderer.renders)
     }
 
     @Test
@@ -279,7 +730,7 @@ class MirrorEngineTest {
         val canceled = mutableListOf<String>()
         mirror.originalCanceler = OriginalCanceler { canceled.add(it) }
 
-        val event = DismissEvent(own.clientId, "0|com.x|1|t", 1L)
+        val event = DismissEvent(me.clientId, "0|com.x|1|t", 1L)
         channel.deliver(
             seal(
                 own,
@@ -292,9 +743,29 @@ class MirrorEngineTest {
             DeliveryMode.WEBSOCKET,
         )
 
-        assertEquals(listOf(own.clientId to "0|com.x|1|t"), renderer.cleared)
+        assertEquals(listOf(me.clientId to "0|com.x|1|t"), renderer.cleared)
         assertEquals(listOf("0|com.x|1|t"), canceled)
         assertEquals(DeliveryMode.WEBSOCKET, activityLog.events.value.single().deliveryMode)
+    }
+
+    @Test
+    fun observerClearsOnlyTheMirrorEvenIfALocalKeyMatches() = runBlocking {
+        val me = newSigner()
+        val keys = newHpke()
+        val peer = newSigner()
+        val trust = FakeTrustState().apply { peers.value = listOf(peerOf(peer, newHpke().publicKeyset)) }
+        val renderer = RecordingRenderer()
+        val (channel, mirror) = engine(me, keys.privateKeyset, trust, renderer)
+        val canceled = mutableListOf<String>()
+        mirror.originalCanceler = OriginalCanceler { canceled.add(it) }
+        mirror.iosOriginCanceler = OriginalCanceler { canceled.add(it) }
+        val source = ClientId("third-device")
+        val event = DismissEvent(source, "0|com.x|1|t", 10L)
+        channel.deliver(seal(peer, MessageType.DISMISSAL, ProtocolCodec.encodeToCbor(event),
+            me.clientId, keys.publicKeyset, "observer"))
+        assertEquals(listOf(source to event.sourceKey), renderer.cleared)
+        mirror.dismissLocal(source, "ancs|ip|com.x|7")
+        assertTrue(canceled.isEmpty())
     }
 
     @Test
@@ -312,6 +783,8 @@ class MirrorEngineTest {
 
         // Swiping an iOS mirror locally doesn't remove it from the iPhone, so the dismissal must be propagated.
         mirror.dismissLocal(me.clientId, "ancs|ip|com.x|7")
+        mirror.sourceRemoved("ancs|ip|com.x|8")
+        mirror.dismissLocal(me.clientId, "ancs|ip|com.x|9", syncToMesh = false)
 
         assertEquals(listOf("ancs|ip|com.x|7"), iosCleared)
     }
@@ -330,7 +803,7 @@ class MirrorEngineTest {
         mirror.iosOriginCanceler = OriginalCanceler { iosCleared.add(it) }
 
         // A peer's dismissal must clear the bridged iPhone notification too (like cancelling an Android original).
-        val event = DismissEvent(own.clientId, "ancs|ip|com.x|7", 1L)
+        val event = DismissEvent(me.clientId, "ancs|ip|com.x|7", 1L)
         channel.deliver(
             seal(
                 own,
@@ -887,9 +1360,12 @@ class MirrorEngineTest {
 
         deliver("live", forceSilent = false)
         assertEquals(0, renderer.silentRenders)
+        assertEquals(RenderPhase.INITIAL, renderer.lastPhase)
         deliver("live", forceSilent = false)
         assertEquals(1, renderer.silentRenders)
+        assertEquals(RenderPhase.UPDATE, renderer.lastPhase)
         deliver("replayed", forceSilent = true)
+        assertEquals(RenderPhase.REPLAY, renderer.lastPhase)
         assertEquals(3, renderer.renders)
         assertEquals(2, renderer.silentRenders)
         assertEquals(1, log.events.value.size)

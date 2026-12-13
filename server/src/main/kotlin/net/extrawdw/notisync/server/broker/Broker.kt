@@ -218,11 +218,12 @@ class Broker(
         // Pending-dismissal hint for the iOS NSE's piggyback drain. A dismissal must never ride its
         // own alert push — an NSE miss (BFU after reboot, memory kill, timeout) falls back to
         // displaying the payload, and a dismissal has no legitimate visible form — so it stays a quiet
-        // envelope, and the NOTIFICATION alert advertises how many DISMISSALs are queued; the NSE
+        // envelope, and the HIGH NOTIFICATION alert advertises how many DISMISSALs are queued; the NSE
         // pulls exactly those (DATA_SYNC isn't worth NSE budget and stays for the app's drain paths).
         val pendingDismissals =
-            if (envelope.typ == MessageType.NOTIFICATION) relay.countPending(recipient, MessageType.DISMISSAL.name)
-            else 0L
+            if (envelope.typ == MessageType.NOTIFICATION && urgency == Urgency.HIGH) {
+                relay.countPending(recipient, MessageType.DISMISSAL.name)
+            } else 0L
 
         suspend fun deliverLive(): Boolean {
             if (!hub.isOnline(recipient)) return false
@@ -339,9 +340,9 @@ class Broker(
         acceptedAt: Long,
     ): PushPayload {
         val b64env = b64.encodeToString(envelopeBytes)
-        // "mtyp" carries the E2E message type (broker-visible on the envelope) for APNs delivery-class and
-        // recipient-side dispatch. APNs alerts for NOTIFICATION or any signed HIGH urgency override;
-        // FCM/Android ignores mtyp. "pnc" (NOTIFICATION only, when > 0) is the pending-DISMISSAL count
+        // Urgency selects APNs alert (HIGH) or background (NORMAL). "mtyp" determines the HIGH
+        // fallback category and recipient-side dispatch. FCM/Android ignores it.
+        // "pnc" (NOTIFICATION only, when > 0) is the pending-DISMISSAL count
         // computed in [send]; capped so the value can't grow the payload past its accounted overhead.
         val base = buildMap {
             put("mtyp", messageType.name)

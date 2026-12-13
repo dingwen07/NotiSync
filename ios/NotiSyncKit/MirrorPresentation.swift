@@ -345,7 +345,7 @@ nonisolated enum MirrorPresentation {
             "channelId": n.channelId ?? "",
             "channelName": n.channelName ?? "",
             "appLabel": n.appLabel,
-            "isClearable": n.isClearable,   // #14 — a swipe of a non-clearable mirror must not sync-dismiss
+            "isClearable": n.isClearable ?? false,
             // Action round-trip: whether a tap should be replayed on the origin, and each mirrored
             // action keyed by index (title = the echo the origin verifies before firing; label + semantic
             // rebuild the native iOS category row and replay text-input responses).

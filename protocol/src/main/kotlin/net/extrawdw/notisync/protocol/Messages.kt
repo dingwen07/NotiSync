@@ -335,7 +335,27 @@ data class CapturedNotification(
     // --- Promoted ongoing / Live Update presentation (appended; null from an older producer) ---
     /** Android 16 Live Update metadata. Other platforms deliberately ignore this optional hint. */
     @CborLabel(62) val liveUpdate: NotificationLiveUpdate? = null,
-)
+    /** The source requests quiet presentation. A receiver may render silently, suppress, or retain the
+     *  notification only in its Inbox. Independent of transport urgency and the in-place update hint. */
+    @CborLabel(63) val quietDelivery: Boolean = false,
+) {
+    // Android calls without CallStyle commonly become foreground services on answer. ANCS uses
+    // CALL for missed calls and voicemail too, so only its explicit call type identifies a live call.
+    private val liveCallType: CallType?
+        get() = callType ?: when {
+            originPlatform != OriginPlatform.ANDROID_LOCAL || category != MirrorCategory.CALL -> null
+            isForegroundService -> CallType.ONGOING
+            else -> CallType.INCOMING
+        }
+
+    fun isRingingCall(): Boolean = liveCallType == CallType.INCOMING || liveCallType == CallType.SCREENING
+
+    fun isAnsweredCall(): Boolean = liveCallType == CallType.ONGOING
+
+    /** A local dismissal may propagate to other devices only for clearable, non-live notifications.
+     *  Derived on receipt, independent of presentation, content updates and transport urgency. */
+    val canSyncDismissal: Boolean get() = isClearable && liveCallType == null
+}
 
 /** Idempotent dismissal: removing the mirrored notification keyed by ([sourceClientId], [sourceKey]). */
 @Serializable

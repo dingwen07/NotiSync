@@ -99,12 +99,22 @@ class MirrorMediaSessions(
             entry.session.sessionToken
         }
 
+    /** Delayed artwork can update only the session that requested it, never restart playback after a clear. */
+    fun refreshArtwork(tag: String, notif: CapturedNotification, albumArt: Bitmap?): MediaSession.Token? =
+        onMain {
+            val entry = sessions[tag]?.takeIf { it.lastRemotePostTime == notif.postTime } ?: return@onMain null
+            entry.session.setMetadata(metadataFor(notif, albumArt))
+            entry.session.sessionToken
+        }
+
     /** Deactivate and release the session for [tag], clearing its system media card. */
     fun release(tag: String) {
-        main.post {
+        fun releaseOnMain() {
+            val entry = sessions.remove(tag) ?: return
             router?.deactivate(tag)
-            sessions.remove(tag)?.let(::releaseEntry)
+            releaseEntry(entry)
         }
+        if (Looper.myLooper() == main.looper) releaseOnMain() else main.post { releaseOnMain() }
     }
 
     /** Relay an Output Switcher slider move through the same debounced volume path as the system panel. */
